@@ -13,9 +13,10 @@ fun SongEntity.toDomain(): Song = Song(
     album = album,
     duration = duration,
     uri = uri.toUri(),
-    albumArtUri = if (albumId > 0L) ContentUris.withAppendedId(
-        Uri.parse("content://media/external/audio/albumart"), albumId
-    ) else null,
+    albumArtUri = remoteArtworkUrl?.takeIf { it.isNotBlank() }?.toUri()
+        ?: if (albumId > 0L) ContentUris.withAppendedId(
+            Uri.parse("content://media/external/audio/albumart"), albumId
+        ) else null,
     albumId = albumId,
     genre = genre,
     year = year,

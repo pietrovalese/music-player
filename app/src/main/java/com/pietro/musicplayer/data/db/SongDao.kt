@@ -28,4 +28,35 @@ interface SongDao {
 
     @Query("UPDATE songs SET isFavorite = :isFavorite WHERE id = :songId")
     suspend fun setFavorite(songId: Long, isFavorite: Boolean)
+
+    @Query("SELECT * FROM songs WHERE metadataStatus IN (0, 3) ORDER BY dateAdded DESC")
+    suspend fun getSongsNeedingMetadataEnrichment(): List<SongEntity>
+
+    @Query(
+        """
+        UPDATE songs
+        SET title = :title,
+            artist = :artist,
+            album = :album,
+            genre = :genre,
+            year = :year,
+            remoteArtworkUrl = :remoteArtworkUrl,
+            metadataStatus = :status,
+            metadataSource = :source,
+            metadataUpdatedAt = :updatedAt
+        WHERE id = :songId
+        """
+    )
+    suspend fun updateEnrichedMetadata(
+        songId: Long,
+        title: String,
+        artist: String,
+        album: String,
+        genre: String?,
+        year: Int?,
+        remoteArtworkUrl: String?,
+        status: Int,
+        source: String?,
+        updatedAt: Long
+    )
 }

@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.pietro.musicplayer.R
+import com.pietro.musicplayer.data.metadata.MetadataSyncState
 import com.pietro.musicplayer.domain.recommendation.SmartPlaylist
 import com.pietro.musicplayer.domain.recommendation.WrappedAvailability
 import com.pietro.musicplayer.ui.library.CollectionDestination
@@ -74,6 +75,7 @@ fun HomeScreen(
     val wrappedAvailability by viewModel.wrappedAvailability.collectAsState()
     val wrappedStats by viewModel.wrappedStats.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
+    val metadataSyncState by viewModel.metadataSyncState.collectAsState()
 
     var selectedFilter by remember { mutableStateOf(HomeFilter.ALL) }
 
@@ -229,6 +231,35 @@ fun HomeScreen(
                                 color = if (selected) SpotifyBlack else SpotifyWhite,
                                 style = MaterialTheme.typography.labelMedium,
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+
+                val syncState = metadataSyncState
+                if (syncState is MetadataSyncState.Enriching) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        color = SpotifyMedGrey,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = SpotifyGreen
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Aggiornamento metadati (${syncState.processed}/${syncState.total})...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SpotifyWhite,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

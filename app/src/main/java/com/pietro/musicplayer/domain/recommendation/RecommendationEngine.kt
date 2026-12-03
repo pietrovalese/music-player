@@ -3,8 +3,11 @@ package com.pietro.musicplayer.domain.recommendation
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import com.pietro.musicplayer.data.db.PlayHistoryEntity
+import com.pietro.musicplayer.domain.metadata.GenreNormalizer
+import com.pietro.musicplayer.domain.metadata.LocalMetadataCleaner
 import com.pietro.musicplayer.domain.model.Song
 import java.util.Calendar
+import java.util.Locale
 import kotlin.math.abs
 
 @Immutable
@@ -106,9 +109,13 @@ object RecommendationEngine {
     private data class UserAffinityProfile(
         val playCountBySongId: Map<Long, Int>,
         val lastPlayedBySongId: Map<Long, Long>,
+        val recentlyPlayedIds: Set<Long>,
         val artistScore: Map<String, Double>,
-        val genreScore: Map<String, Double>
+        val genreScore: Map<String, Double>,
+        val coPlayAffinity: Map<Long, Map<Long, Int>>
     )
+
+    private fun artistKey(artist: String): String = artist.trim().lowercase(Locale.ROOT)
 
     fun evaluateWrappedAvailability(nowMs: Long = System.currentTimeMillis()): WrappedAvailability {
         val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
@@ -226,7 +233,7 @@ object RecommendationEngine {
 
         val dailyMixes = buildDailyMixesInternal(allSongs, profile)
         val madeForYou = buildMadeForYouInternal(allSongs, history, profile, now)
-        val becauseYouListened = buildBecauseYouListenedToInternal(allSongs, songMap, history)
+        val becauseYouListened = buildBecauseYouListenedToInternal(allSongs, songMap, history, profile)
 
         return RecommendationSnapshot(
             recentSongs = recentSongs,
@@ -245,10 +252,14 @@ object RecommendationEngine {
     ): UserAffinityProfile {
         val playCountBySongId = HashMap<Long, Int>()
         val lastPlayedBySongId = HashMap<Long, Long>()
+        val recentlyPlayedIds = HashSet<Long>()
         val artistScore = HashMap<String, Double>()
         val genreScore = HashMap<String, Double>()
+        val coPlayAffinity = HashMap<Long, HashMap<Long, Int>>()
 
         val thirtyDaysMs = 30L * 24L * 60L * 60L * 1000L
+        val sixHoursMs = 6L * 60L * 60L * 1000L
+        val sessionGapMs = 30L * 60L * 1000L
 
         for (entry in history) {
             playCountBySongId[entry.songId] = (playCountBySongId[entry.songId] ?: 0) + 1
@@ -256,26 +267,53 @@ object RecommendationEngine {
             if (entry.playedAt > prevLast) {
                 lastPlayedBySongId[entry.songId] = entry.playedAt
             }
+            if (nowMs - entry.playedAt <= sixHoursMs) {
+                recentlyPlayedIds.add(entry.songId)
+            }
 
             val song = songMap[entry.songId] ?: continue
             val ageMs = (nowMs - entry.playedAt).coerceAtLeast(0L)
             val recencyWeight = 1.0 + (1.0 - (ageMs.toDouble() / thirtyDaysMs).coerceIn(0.0, 1.0))
-            val completionWeight = (entry.completionPercent.coerceIn(10, 100) / 100.0)
+            val completionWeight = if (entry.completionPercent < 30) {
+                0.15
+            } else {
+                entry.completionPercent.coerceIn(30, 100) / 100.0
+            }
             val score = recencyWeight * completionWeight
 
-            artistScore[song.artist] = (artistScore[song.artist] ?: 0.0) + score
-            val genre = song.genre
-            if (!genre.isNullOrBlank()) {
-                genreScore[genre] = (genreScore[genre] ?: 0.0) + score
+            val aKey = artistKey(song.artist)
+            artistScore[aKey] = (artistScore[aKey] ?: 0.0) + score
+            val macroGenre = GenreNormalizer.normalize(song.genre)
+            if (macroGenre != null) {
+                genreScore[macroGenre] = (genreScore[macroGenre] ?: 0.0) + score
+            }
+        }
+
+        if (history.size >= 2) {
+            val ordered = history.sortedBy { it.playedAt }
+            for (i in ordered.indices) {
+                val base = ordered[i]
+                var j = i + 1
+                while (j < ordered.size && (ordered[j].playedAt - base.playedAt) <= sessionGapMs) {
+                    val peer = ordered[j]
+                    if (peer.songId != base.songId) {
+                        val mapA = coPlayAffinity.getOrPut(base.songId) { HashMap() }
+                        mapA[peer.songId] = (mapA[peer.songId] ?: 0) + 1
+                        val mapB = coPlayAffinity.getOrPut(peer.songId) { HashMap() }
+                        mapB[base.songId] = (mapB[base.songId] ?: 0) + 1
+                    }
+                    j++
+                }
             }
         }
 
         for (song in allSongs) {
             if (song.isFavorite) {
-                artistScore[song.artist] = (artistScore[song.artist] ?: 0.0) + 3.0
-                val genre = song.genre
-                if (!genre.isNullOrBlank()) {
-                    genreScore[genre] = (genreScore[genre] ?: 0.0) + 2.5
+                val aKey = artistKey(song.artist)
+                artistScore[aKey] = (artistScore[aKey] ?: 0.0) + 3.0
+                val macroGenre = GenreNormalizer.normalize(song.genre)
+                if (macroGenre != null) {
+                    genreScore[macroGenre] = (genreScore[macroGenre] ?: 0.0) + 2.5
                 }
             }
         }
@@ -283,26 +321,75 @@ object RecommendationEngine {
         return UserAffinityProfile(
             playCountBySongId = playCountBySongId,
             lastPlayedBySongId = lastPlayedBySongId,
+            recentlyPlayedIds = recentlyPlayedIds,
             artistScore = artistScore,
-            genreScore = genreScore
+            genreScore = genreScore,
+            coPlayAffinity = coPlayAffinity
         )
     }
 
     private fun scoreSong(
         song: Song,
         profile: UserAffinityProfile,
-        favorDiscovery: Boolean = false
+        favorDiscovery: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
     ): Double {
         val plays = profile.playCountBySongId[song.id] ?: 0
         val favBoost = if (song.isFavorite) 6.0 else 0.0
-        val artistAffinity = (profile.artistScore[song.artist] ?: 0.0) * 1.4
-        val genreAffinity = song.genre?.let { profile.genreScore[it] ?: 0.0 } ?: 0.0
+        val artistAffinity = (profile.artistScore[artistKey(song.artist)] ?: 0.0) * 1.4
+        val macroGenre = GenreNormalizer.normalize(song.genre)
+        val genreAffinity = macroGenre?.let { profile.genreScore[it] ?: 0.0 } ?: 0.0
         val playScore = if (favorDiscovery) {
-            if (plays == 0) 5.5 else 2.0 / (plays + 1)
+            val baseDiscovery = if (plays == 0) 5.5 else 2.0 / (plays + 1)
+            val fourteenDaysMs = 14L * 24L * 60L * 60L * 1000L
+            val freshnessBoost = if (song.dateAdded > 0L && (nowMs - song.dateAdded) <= fourteenDaysMs) 3.5 else 0.0
+            val recentPenalty = if (song.id in profile.recentlyPlayedIds) -2.0 else 0.0
+            baseDiscovery + freshnessBoost + recentPenalty
         } else {
             plays * 2.2
         }
         return favBoost + artistAffinity + genreAffinity + playScore
+    }
+
+    private fun interleaveByArtist(
+        songs: List<Song>,
+        maxTracks: Int = 25,
+        maxPerArtist: Int = 4
+    ): List<Song> {
+        if (songs.isEmpty() || maxTracks <= 0) return emptyList()
+        val remaining = songs.toMutableList()
+        val picked = ArrayList<Song>(minOf(maxTracks, songs.size))
+        val artistCounts = HashMap<String, Int>()
+        var lastArtistKey: String? = null
+
+        while (picked.size < maxTracks && remaining.isNotEmpty()) {
+            var chosenIndex = -1
+            for (i in remaining.indices) {
+                val key = artistKey(remaining[i].artist)
+                val count = artistCounts[key] ?: 0
+                if (count < maxPerArtist && key != lastArtistKey) {
+                    chosenIndex = i
+                    break
+                }
+            }
+            if (chosenIndex == -1) {
+                for (i in remaining.indices) {
+                    val key = artistKey(remaining[i].artist)
+                    if ((artistCounts[key] ?: 0) < maxPerArtist) {
+                        chosenIndex = i
+                        break
+                    }
+                }
+            }
+            if (chosenIndex == -1) break
+
+            val song = remaining.removeAt(chosenIndex)
+            val key = artistKey(song.artist)
+            artistCounts[key] = (artistCounts[key] ?: 0) + 1
+            lastArtistKey = key
+            picked.add(song)
+        }
+        return picked
     }
 
     private fun buildDailyMixesInternal(
@@ -314,51 +401,104 @@ object RecommendationEngine {
         val mixes = mutableListOf<SmartPlaylist>()
         val usedSongIds = HashSet<Long>()
 
-        val validGenres = allSongs
-            .filter { !it.genre.isNullOrBlank() }
-            .groupBy { it.genre!!.trim() }
+        val genreGroups = HashMap<String, MutableList<Song>>()
+        for (song in allSongs) {
+            val macroGenre = GenreNormalizer.normalize(song.genre) ?: continue
+            genreGroups.getOrPut(macroGenre) { mutableListOf() }.add(song)
+        }
+
+        val totalGenreTagged = genreGroups.values.sumOf { it.size }
+        val validGenres = genreGroups.entries
             .filter { (_, list) -> list.size >= 3 }
-            .entries
             .sortedByDescending { (genre, list) ->
                 (profile.genreScore[genre] ?: 0.0) * 10.0 + list.size
             }
 
         var mixNumber = 1
-        for ((genre, genreSongs) in validGenres) {
+        for (index in validGenres.indices) {
             if (mixNumber > 4) break
-            val ranked = genreSongs
+            val (genre, genreSongs) = validGenres[index]
+
+            // Max 1 mix per canonical macro-genre
+            val rankedCandidates = genreSongs
                 .sortedByDescending { song ->
                     val plays = profile.playCountBySongId[song.id] ?: 0
                     val discoveryBalance = if (plays == 0) 2.5 else plays * 1.5
                     scoreSong(song, profile) + discoveryBalance
                 }
-                .take(25)
+            val primaryMixSongs = interleaveByArtist(rankedCandidates, maxTracks = 25, maxPerArtist = 4)
 
-            if (ranked.isNotEmpty()) {
-                val artistsPreview = ranked.asSequence().map { it.artist }.distinct().take(3).joinToString(", ")
+            if (primaryMixSongs.isNotEmpty()) {
+                val artistsPreview = primaryMixSongs
+                    .asSequence()
+                    .map { it.artist }
+                    .distinctBy { artistKey(it) }
+                    .take(3)
+                    .joinToString(", ")
                 mixes.add(
                     SmartPlaylist(
                         id = "daily_mix_$mixNumber",
-                        title = "Daily Mix $mixNumber",
+                        title = "Mix $genre",
                         subtitle = artistsPreview,
                         description = "Un mix di $genre selezionato su misura per te: $artistsPreview e altro.",
                         badgeText = "DAILY MIX 0$mixNumber",
                         accentColor = mixColors[(mixNumber - 1) % mixColors.size],
-                        songs = ranked
+                        songs = primaryMixSongs
                     )
                 )
-                for (song in ranked) usedSongIds.add(song.id)
+                for (song in primaryMixSongs) usedSongIds.add(song.id)
                 mixNumber++
+            }
+
+            // Second mix for the top macro-genre only if it dominates (>= 55%) and has >= 24 tracks
+            if (
+                index == 0 &&
+                mixNumber <= 4 &&
+                totalGenreTagged > 0 &&
+                genreSongs.size >= 24 &&
+                (genreSongs.size.toDouble() / totalGenreTagged.toDouble()) >= 0.55
+            ) {
+                val discoveryPool = genreSongs
+                    .filter { it.id !in usedSongIds }
+                    .sortedByDescending { song -> scoreSong(song, profile, favorDiscovery = true) }
+                val discoveryMixSongs = interleaveByArtist(discoveryPool, maxTracks = 25, maxPerArtist = 4)
+                if (discoveryMixSongs.size >= 5) {
+                    val artistsPreview = discoveryMixSongs
+                        .asSequence()
+                        .map { it.artist }
+                        .distinctBy { artistKey(it) }
+                        .take(3)
+                        .joinToString(", ")
+                    mixes.add(
+                        SmartPlaylist(
+                            id = "daily_mix_$mixNumber",
+                            title = "Mix $genre • Scoperte",
+                            subtitle = artistsPreview,
+                            description = "Nuove tracce e gemme di $genre dalla tua libreria: $artistsPreview e altro.",
+                            badgeText = "DAILY MIX 0$mixNumber",
+                            accentColor = mixColors[(mixNumber - 1) % mixColors.size],
+                            songs = discoveryMixSongs
+                        )
+                    )
+                    for (song in discoveryMixSongs) usedSongIds.add(song.id)
+                    mixNumber++
+                }
             }
         }
 
         if (mixNumber <= 4) {
             val remainingSongs = allSongs.filter { it.id !in usedSongIds }
-            val byArtist = (if (remainingSongs.size >= 4) remainingSongs else allSongs)
-                .groupBy { it.artist }
+            val pool = if (remainingSongs.size >= 4) remainingSongs else allSongs
+            val knownArtistsOnly = pool.filter {
+                !it.artist.equals(LocalMetadataCleaner.UNKNOWN_ARTIST, ignoreCase = true)
+            }
+            val clusterSource = if (knownArtistsOnly.size >= 4) knownArtistsOnly else pool
+
+            val byArtist = clusterSource
+                .groupBy { artistKey(it.artist) }
                 .entries
-                .sortedByDescending { (artist, list) ->
-                    (profile.artistScore[artist] ?: 0.0) * 10.0 + list.size
+                .sortedByDescending { (aKey, list) ->
+                    (profile.artistScore[aKey] ?: 0.0) * 10.0 + list.size
                 }
 
             val chunkCount = (4 - mixNumber + 1).coerceAtLeast(1)
@@ -367,15 +507,20 @@ object RecommendationEngine {
 
             for (group in artistGroups) {
                 if (mixNumber > 4) break
-                val clusterSongs = group.asSequence()
+                val clusterCandidates = group.asSequence()
                     .flatMap { it.value.asSequence() }
                     .distinctBy { it.id }
                     .sortedByDescending { scoreSong(it, profile) }
-                    .take(25)
                     .toList()
+                val clusterSongs = interleaveByArtist(clusterCandidates, maxTracks = 25, maxPerArtist = 4)
 
                 if (clusterSongs.isNotEmpty()) {
-                    val artistsPreview = clusterSongs.asSequence().map { it.artist }.distinct().take(3).joinToString(", ")
+                    val artistsPreview = clusterSongs
+                        .asSequence()
+                        .map { it.artist }
+                        .distinctBy { artistKey(it) }
+                        .take(3)
+                        .joinToString(", ")
                     mixes.add(
                         SmartPlaylist(
                             id = "daily_mix_$mixNumber",
@@ -439,12 +584,12 @@ object RecommendationEngine {
         )
 
         // 2. Gemme nascoste
-        val hiddenGems = allSongs
+        val hiddenGemCandidates = allSongs
             .asSequence()
             .filter { (profile.playCountBySongId[it.id] ?: 0) <= 1 }
-            .sortedByDescending { song -> scoreSong(song, profile, favorDiscovery = true) }
-            .take(25)
+            .sortedByDescending { song -> scoreSong(song, profile, favorDiscovery = true, nowMs = now) }
             .toList()
+        val hiddenGems = interleaveByArtist(hiddenGemCandidates, maxTracks = 25, maxPerArtist = 3)
             .ifEmpty { allSongs.reversed().take(20) }
 
         result.add(
@@ -460,14 +605,18 @@ object RecommendationEngine {
         )
 
         // 3. Torna ad ascoltare
-        val rewindSongs = allSongs
+        val previouslyPlayed = allSongs.filter { it.id in profile.lastPlayedBySongId }
+        val rewindSource = if (previouslyPlayed.isNotEmpty()) previouslyPlayed else allSongs
+        val rewindCandidates = rewindSource
             .sortedWith(
-                compareByDescending<Song> {
-                    val lastPlayed = profile.lastPlayedBySongId[it.id] ?: Long.MAX_VALUE
-                    if (lastPlayed == Long.MAX_VALUE) 0L else (now - lastPlayed)
-                }.thenByDescending { profile.playCountBySongId[it.id] ?: 0 }
+                compareByDescending<Song> { song ->
+                    val lastPlayed = profile.lastPlayedBySongId[song.id] ?: now
+                    val ageDays = ((now - lastPlayed).coerceAtLeast(0L) / (24L * 60L * 60L * 1000L)).toDouble()
+                    val plays = profile.playCountBySongId[song.id] ?: 0
+                    (ageDays * 0.4) + (plays * 1.5)
+                }.thenByDescending { if (it.isFavorite) 1 else 0 }
             )
-            .take(25)
+        val rewindSongs = interleaveByArtist(rewindCandidates, maxTracks = 25, maxPerArtist = 4)
 
         result.add(
             SmartPlaylist(
@@ -511,39 +660,69 @@ object RecommendationEngine {
     private fun buildBecauseYouListenedToInternal(
         allSongs: List<Song>,
         songMap: Map<Long, Song>,
-        history: List<PlayHistoryEntity>
+        history: List<PlayHistoryEntity>,
+        profile: UserAffinityProfile
     ): Pair<String, List<Song>>? {
         if (allSongs.isEmpty()) return null
 
         val targetArtist = history
             .asSequence()
             .mapNotNull { songMap[it.songId]?.artist }
-            .firstOrNull { it != "Artista sconosciuto" }
-            ?: allSongs.firstOrNull { it.isFavorite }?.artist
-            ?: allSongs.groupBy { it.artist }.maxByOrNull { it.value.size }?.key
+            .firstOrNull { !it.equals(LocalMetadataCleaner.UNKNOWN_ARTIST, ignoreCase = true) }
+            ?: allSongs.firstOrNull {
+                it.isFavorite && !it.artist.equals(LocalMetadataCleaner.UNKNOWN_ARTIST, ignoreCase = true)
+            }?.artist
+            ?: allSongs
+                .filter { !it.artist.equals(LocalMetadataCleaner.UNKNOWN_ARTIST, ignoreCase = true) }
+                .groupBy { artistKey(it.artist) }
+                .maxByOrNull { it.value.size }
+                ?.value?.firstOrNull()?.artist
             ?: return null
 
-        val artistGenres = allSongs
+        val targetKey = artistKey(targetArtist)
+        val targetArtistSongs = allSongs.filter { artistKey(it.artist) == targetKey }
+
+        val artistGenres = targetArtistSongs
             .asSequence()
-            .filter { it.artist == targetArtist }
-            .mapNotNull { it.genre?.takeIf { g -> g.isNotBlank() } }
+            .mapNotNull { GenreNormalizer.normalize(it.genre) }
             .toSet()
 
-        val recommendations = allSongs
+        val artistYears = targetArtistSongs.mapNotNull { it.year?.takeIf { y -> y > 0 } }
+        val avgArtistYear = if (artistYears.isNotEmpty()) artistYears.average().toInt() else null
+
+        val topTargetTracks = targetArtistSongs
+            .sortedByDescending { scoreSong(it, profile) }
+            .take(4)
+
+        val relatedOtherArtists = allSongs
             .asSequence()
             .filter { song ->
-                song.artist == targetArtist ||
-                    (artistGenres.isNotEmpty() && song.genre in artistGenres)
+                if (artistKey(song.artist) == targetKey) return@filter false
+                val songGenre = GenreNormalizer.normalize(song.genre)
+                val genreMatch = artistGenres.isNotEmpty() && songGenre in artistGenres
+                val eraMatch = avgArtistYear != null && song.year != null && abs(song.year - avgArtistYear) <= 5
+                genreMatch || eraMatch
             }
-            .sortedWith(
-                compareByDescending<Song> { if (it.artist == targetArtist) 1 else 0 }
-                    .thenByDescending { if (it.isFavorite) 1 else 0 }
-            )
-            .take(15)
+            .sortedByDescending { candidate ->
+                var score = scoreSong(candidate, profile)
+                val songGenre = GenreNormalizer.normalize(candidate.genre)
+                if (artistGenres.isNotEmpty() && songGenre in artistGenres) score += 8.0
+                if (avgArtistYear != null && candidate.year != null) {
+                    val diff = abs(candidate.year - avgArtistYear)
+                    score += (4.0 - diff * 0.6).coerceAtLeast(0.0)
+                }
+                score
+            }
             .toList()
 
-        if (recommendations.isEmpty()) return null
-        return targetArtist to recommendations
+        val combined = interleaveByArtist(
+            topTargetTracks + relatedOtherArtists,
+            maxTracks = 15,
+            maxPerArtist = 4
+        )
+
+        if (combined.isEmpty()) return null
+        return targetArtist to combined
     }
 
     fun buildSongRadio(
@@ -554,16 +733,20 @@ object RecommendationEngine {
         if (allSongs.isEmpty()) return listOf(seed)
         val songMap = allSongs.associateBy { it.id }
         val profile = buildAffinityProfile(allSongs, songMap, history)
+        val seedArtistKey = artistKey(seed.artist)
+        val seedGenre = GenreNormalizer.normalize(seed.genre)
+        val seedCoPlays = profile.coPlayAffinity[seed.id] ?: emptyMap()
 
-        val candidates = allSongs
+        val rankedCandidates = allSongs
             .asSequence()
             .filter { it.id != seed.id }
             .sortedByDescending { candidate ->
                 var score = 0.0
-                if (candidate.artist.equals(seed.artist, ignoreCase = true)) score += 12.0
-                if (!seed.genre.isNullOrBlank() && candidate.genre.equals(seed.genre, ignoreCase = true)) {
-                    score += 8.0
-                }
+                if (artistKey(candidate.artist) == seedArtistKey) score += 12.0
+                val candidateGenre = GenreNormalizer.normalize(candidate.genre)
+                if (seedGenre != null && candidateGenre == seedGenre) score += 8.0
+                val coPlays = seedCoPlays[candidate.id] ?: 0
+                if (coPlays > 0) score += (coPlays * 2.5).coerceAtMost(10.0)
                 if (seed.albumId > 0L && candidate.albumId == seed.albumId) score += 3.0
                 if (seed.year != null && candidate.year != null) {
                     val yearDiff = abs(seed.year - candidate.year)
@@ -572,10 +755,10 @@ object RecommendationEngine {
                 score += scoreSong(candidate, profile) * 0.4
                 score
             }
-            .take(24)
             .toList()
 
-        return listOf(seed) + candidates
+        val diverseCandidates = interleaveByArtist(rankedCandidates, maxTracks = 24, maxPerArtist = 3)
+        return listOf(seed) + diverseCandidates
     }
 
     fun computeWrappedStats(
@@ -669,9 +852,9 @@ object RecommendationEngine {
         }
 
         val genreSource = if (effectivePlays.isNotEmpty()) {
-            effectivePlays.mapNotNull { it.first.genre?.takeIf { g -> g.isNotBlank() } }
+            effectivePlays.mapNotNull { GenreNormalizer.normalize(it.first.genre) }
         } else {
-            allSongs.mapNotNull { it.genre?.takeIf { g -> g.isNotBlank() } }
+            allSongs.mapNotNull { GenreNormalizer.normalize(it.genre) }
         }
 
         val genreCounts = genreSource.groupingBy { it }.eachCount()

@@ -71,11 +71,22 @@ object DatabaseModule {
         }
     }
 
+    private val MIGRATION_2_3 = object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE songs ADD COLUMN rawTitle TEXT DEFAULT NULL")
+            db.execSQL("ALTER TABLE songs ADD COLUMN rawArtist TEXT DEFAULT NULL")
+            db.execSQL("ALTER TABLE songs ADD COLUMN remoteArtworkUrl TEXT DEFAULT NULL")
+            db.execSQL("ALTER TABLE songs ADD COLUMN metadataStatus INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE songs ADD COLUMN metadataSource TEXT DEFAULT NULL")
+            db.execSQL("ALTER TABLE songs ADD COLUMN metadataUpdatedAt INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+
     @Provides
     @Singleton
     fun provideDatabase(@ApplicationContext ctx: Context): MusicDatabase =
         Room.databaseBuilder(ctx, MusicDatabase::class.java, "music_db")
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
             .fallbackToDestructiveMigrationOnDowngrade()
             .build()
 

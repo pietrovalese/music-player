@@ -10,7 +10,7 @@ import androidx.room.RoomDatabase
         PlaylistSongCrossRef::class,
         PlayHistoryEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class MusicDatabase : RoomDatabase() {

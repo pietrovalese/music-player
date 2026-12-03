@@ -7,13 +7,18 @@ import com.pietro.musicplayer.data.db.PlaylistEntity
 import com.pietro.musicplayer.data.db.PlaylistSongCrossRef
 import com.pietro.musicplayer.data.db.PlaylistWithSongs
 import com.pietro.musicplayer.data.db.SongDao
+import com.pietro.musicplayer.data.db.SongEntity
 import com.pietro.musicplayer.data.db.SongWithPlayCount
 import com.pietro.musicplayer.data.mapper.toDomain
-import com.pietro.musicplayer.data.mapper.toEntity
+import com.pietro.musicplayer.data.metadata.MetadataEnricher
+import com.pietro.musicplayer.data.metadata.MetadataSyncState
 import com.pietro.musicplayer.data.scanner.MediaStoreScanner
+import com.pietro.musicplayer.domain.metadata.GenreNormalizer
+import com.pietro.musicplayer.domain.metadata.LocalMetadataCleaner
 import com.pietro.musicplayer.domain.model.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -24,8 +29,11 @@ class MusicRepository @Inject constructor(
     private val songDao: SongDao,
     private val playlistDao: PlaylistDao,
     private val playHistoryDao: PlayHistoryDao,
-    private val scanner: MediaStoreScanner
+    private val scanner: MediaStoreScanner,
+    private val metadataEnricher: MetadataEnricher
 ) {
+    val metadataSyncState: StateFlow<MetadataSyncState> = metadataEnricher.state
+
     // --- Canzoni ---
     val allSongs: Flow<List<Song>> =
         songDao.getAllSongs().map { list -> list.map { it.toDomain() } }
@@ -43,10 +51,52 @@ class MusicRepository @Inject constructor(
         val toUpsert = deviceSongs.mapNotNull { song ->
             val existing = existingById[song.id]
             val effectiveDateAdded = if (song.dateAdded > 0L) song.dateAdded else (existing?.dateAdded ?: now)
-            val candidate = song.copy(
-                isFavorite = existing?.isFavorite ?: false,
-                dateAdded = effectiveDateAdded
-            ).toEntity()
+
+            val candidate = if (
+                existing != null &&
+                (existing.metadataStatus == SongEntity.METADATA_ENRICHED ||
+                    existing.metadataStatus == SongEntity.METADATA_LOCAL_ONLY)
+            ) {
+                existing.copy(
+                    duration = song.duration,
+                    uri = song.uri.toString(),
+                    albumId = song.albumId,
+                    trackNumber = song.trackNumber ?: existing.trackNumber,
+                    genre = GenreNormalizer.normalize(existing.genre),
+                    dateAdded = effectiveDateAdded,
+                    rawTitle = existing.rawTitle ?: song.title,
+                    rawArtist = existing.rawArtist ?: song.artist
+                )
+            } else {
+                val cleaned = LocalMetadataCleaner.clean(
+                    title = song.title,
+                    artist = song.artist,
+                    album = song.album,
+                    genre = song.genre,
+                    year = song.year
+                )
+                SongEntity(
+                    id = song.id,
+                    title = cleaned.title,
+                    artist = cleaned.artist,
+                    album = cleaned.album,
+                    albumId = song.albumId,
+                    duration = song.duration,
+                    uri = song.uri.toString(),
+                    genre = cleaned.genre,
+                    year = cleaned.year ?: existing?.year,
+                    trackNumber = song.trackNumber,
+                    isFavorite = existing?.isFavorite ?: false,
+                    dateAdded = effectiveDateAdded,
+                    rawTitle = existing?.rawTitle ?: song.title,
+                    rawArtist = existing?.rawArtist ?: song.artist,
+                    remoteArtworkUrl = existing?.remoteArtworkUrl,
+                    metadataStatus = existing?.metadataStatus ?: SongEntity.METADATA_PENDING,
+                    metadataSource = existing?.metadataSource,
+                    metadataUpdatedAt = existing?.metadataUpdatedAt ?: 0L
+                )
+            }
+
             if (existing == null || candidate != existing) candidate else null
         }
 
@@ -66,6 +116,8 @@ class MusicRepository @Inject constructor(
             }
         }
     }
+
+    suspend fun enrichPendingMetadata() = metadataEnricher.enrichPendingSongs()
 
     suspend fun setFavorite(songId: Long, isFavorite: Boolean) = withContext(Dispatchers.IO) {
         songDao.setFavorite(songId, isFavorite)

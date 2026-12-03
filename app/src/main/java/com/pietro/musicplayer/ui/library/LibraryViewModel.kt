@@ -8,7 +8,9 @@ import com.pietro.musicplayer.data.db.PlayHistoryEntity
 import com.pietro.musicplayer.data.db.PlaylistEntity
 import com.pietro.musicplayer.data.db.PlaylistWithSongs
 import com.pietro.musicplayer.data.mapper.toDomain
+import com.pietro.musicplayer.data.metadata.MetadataSyncState
 import com.pietro.musicplayer.data.repository.MusicRepository
+import com.pietro.musicplayer.domain.metadata.GenreNormalizer
 import com.pietro.musicplayer.domain.model.Song
 import com.pietro.musicplayer.domain.recommendation.RecommendationEngine
 import com.pietro.musicplayer.domain.recommendation.RecommendationSnapshot
@@ -117,7 +119,10 @@ class LibraryViewModel @Inject constructor(
     private val _wrappedAvailability = MutableStateFlow(RecommendationEngine.evaluateWrappedAvailability())
     val wrappedAvailability: StateFlow<WrappedAvailability> = _wrappedAvailability.asStateFlow()
 
+    val metadataSyncState: StateFlow<MetadataSyncState> = repository.metadataSyncState
+
     private val _hasSyncedOnce = MutableStateFlow(false)
+    private var lastSyncTimestampMs = 0L
 
     // Flussi condivisi tenuti attivi (Eagerly) per evitare stop/ricalcoli su navigazione
     val allSongs: StateFlow<List<Song>> =
@@ -186,7 +191,9 @@ class LibraryViewModel @Inject constructor(
                         a.genre == b.genre &&
                         a.trackNumber == b.trackNumber &&
                         a.duration == b.duration &&
-                        a.dateAdded == b.dateAdded
+                        a.dateAdded == b.dateAdded &&
+                        a.albumArtUri == b.albumArtUri &&
+                        a.year == b.year
                 }
             }
             .map { list -> buildLibraryCatalog(list) }
@@ -402,9 +409,10 @@ class LibraryViewModel @Inject constructor(
                 "name_${song.album.lowercase()}_${song.artist.lowercase()}"
             }
             albumsMap.getOrPut(albumKey) { mutableListOf() }.add(song)
-            artistsMap.getOrPut(song.artist) { mutableListOf() }.add(song)
-            val genre = song.genre?.trim()
-            if (!genre.isNullOrBlank()) {
+            val artistKey = song.artist.trim().lowercase()
+            artistsMap.getOrPut(artistKey) { mutableListOf() }.add(song)
+            val genre = GenreNormalizer.normalize(song.genre)
+            if (genre != null) {
                 genresMap.getOrPut(genre) { mutableListOf() }.add(song)
             }
         }
@@ -438,8 +446,14 @@ class LibraryViewModel @Inject constructor(
             .sortedBy { it.name.lowercase() }
 
         val artists = artistsMap.entries
-            .map { (artistName, artistSongs) ->
+            .map { (_, artistSongs) ->
                 val sortedSongs = artistSongs.sortedBy { it.title.lowercase() }
+                val displayName = sortedSongs
+                    .groupingBy { it.artist.trim() }
+                    .eachCount()
+                    .maxByOrNull { it.value }
+                    ?.key
+                    ?: sortedSongs.first().artist
                 val albumKeys = HashSet<String>(sortedSongs.size)
                 var totalDuration = 0L
                 var artUri: Uri? = null
@@ -451,7 +465,7 @@ class LibraryViewModel @Inject constructor(
                     }
                 }
                 Artist(
-                    name = artistName,
+                    name = displayName,
                     albumCount = albumKeys.size,
                     songCount = sortedSongs.size,
                     totalDuration = totalDuration,
@@ -480,7 +494,10 @@ class LibraryViewModel @Inject constructor(
                     songs = sortedSongs
                 )
             }
-            .sortedBy { it.name.lowercase() }
+            .sortedWith(
+                compareByDescending<Genre> { it.songCount }
+                    .thenBy { it.name.lowercase() }
+            )
 
         return LibraryCatalog(albums = albums, artists = artists, genres = genres)
     }
@@ -586,11 +603,25 @@ class LibraryViewModel @Inject constructor(
     fun syncLibraryIfNeeded(force: Boolean = false) {
         if (!force && _hasSyncedOnce.value) return
         _hasSyncedOnce.value = true
-        viewModelScope.launch { repository.syncLibrary() }
+        lastSyncTimestampMs = System.currentTimeMillis()
+        viewModelScope.launch {
+            repository.syncLibrary()
+            repository.enrichPendingMetadata()
+        }
+    }
+
+    fun syncOnAppResume() {
+        val now = System.currentTimeMillis()
+        if (now - lastSyncTimestampMs < RESUME_SYNC_COOLDOWN_MS) return
+        syncLibraryIfNeeded(force = true)
     }
 
     fun syncLibrary() {
         syncLibraryIfNeeded(force = true)
+    }
+
+    private companion object {
+        const val RESUME_SYNC_COOLDOWN_MS = 15_000L
     }
 
     fun onSearchQueryChange(query: String) {
