@@ -606,6 +606,14 @@ class LibraryViewModel @Inject constructor(
         lastSyncTimestampMs = System.currentTimeMillis()
         viewModelScope.launch {
             repository.syncLibrary()
+        }
+    }
+
+    fun syncLibraryAndEnrichMetadata() {
+        _hasSyncedOnce.value = true
+        lastSyncTimestampMs = System.currentTimeMillis()
+        viewModelScope.launch {
+            repository.syncLibrary()
             repository.enrichPendingMetadata()
         }
     }

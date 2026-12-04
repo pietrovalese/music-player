@@ -9,6 +9,8 @@ import com.pietro.musicplayer.domain.model.Song
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.roundToInt
 
 @Immutable
 sealed interface WrappedAvailability {
@@ -75,6 +77,39 @@ data class GenreStat(
 )
 
 @Immutable
+data class AlbumStat(
+    val name: String,
+    val artist: String,
+    val playCount: Int,
+    val minutesListened: Long,
+    val artworkUri: Uri?
+)
+
+@Immutable
+data class WeekdayStat(
+    val shortLabel: String,
+    val fullLabel: String,
+    val playCount: Int,
+    val ratio: Float
+)
+
+@Immutable
+data class TimeSlotStat(
+    val label: String,
+    val rangeLabel: String,
+    val playCount: Int,
+    val percentage: Float
+)
+
+@Immutable
+data class WrappedFunFact(
+    val tag: String,
+    val title: String,
+    val detail: String,
+    val accentColor: Long
+)
+
+@Immutable
 data class WrappedStats(
     val totalMinutes: Long,
     val totalPlays: Int,
@@ -87,7 +122,36 @@ data class WrappedStats(
     val peakPeriodTitle: String,
     val peakPeriodSubtitle: String,
     val personalityTitle: String,
-    val personalityDescription: String
+    val personalityDescription: String,
+    val totalHours: Float = 0f,
+    val activeDays: Int = 0,
+    val avgMinutesPerActiveDay: Int = 0,
+    val longestStreakDays: Int = 0,
+    val peakDayLabel: String = "",
+    val peakDayPlays: Int = 0,
+    val peakDayMinutes: Long = 0L,
+    val peakHour: Int? = null,
+    val favoriteWeekday: String = "",
+    val weekdayDistribution: List<WeekdayStat> = emptyList(),
+    val timeOfDayDistribution: List<TimeSlotStat> = emptyList(),
+    val topAlbums: List<AlbumStat> = emptyList(),
+    val topArtistSharePercent: Int = 0,
+    val topArtistFanBadge: String = "",
+    val mostRepeatedDaySongTitle: String? = null,
+    val mostRepeatedDaySongArtist: String? = null,
+    val mostRepeatedDayCount: Int = 0,
+    val longestArtistBingeName: String? = null,
+    val longestArtistBingeCount: Int = 0,
+    val averageReleaseYear: Int? = null,
+    val dominantDecade: String? = null,
+    val eraBadge: String = "",
+    val averageCompletionPercent: Int = 0,
+    val libraryCoveragePercent: Int = 0,
+    val diversityScore: Int = 0,
+    val funTimeComparison: String = "",
+    val musicAuraLabel: String = "",
+    val musicAuraColors: List<Long> = listOf(0xFF450AF5L, 0xFF1ED760L),
+    val funFacts: List<WrappedFunFact> = emptyList()
 )
 
 object RecommendationEngine {
@@ -768,26 +832,28 @@ object RecommendationEngine {
         toTimestamp: Long = Long.MAX_VALUE
     ): WrappedStats {
         val songMap = allSongs.associateBy { it.id }
-        val effectivePlays = history
+        val effectiveEntries = history
             .asSequence()
             .filter { it.playedAt in fromTimestamp..toTimestamp }
             .mapNotNull { entry ->
                 val song = songMap[entry.songId] ?: return@mapNotNull null
-                song to entry.playedAt
+                Triple(song, entry.playedAt, entry.completionPercent)
             }
+            .sortedBy { it.second }
             .toList()
 
-        val totalPlays = effectivePlays.size
-        val totalDurationMs = effectivePlays.sumOf { (song, _) -> song.duration }
+        val totalPlays = effectiveEntries.size
+        val totalDurationMs = effectiveEntries.sumOf { (song, _, _) -> song.duration }
         val totalMinutes = (totalDurationMs / 60_000L).coerceAtLeast(
             if (totalPlays > 0) 1L else 0L
         )
+        val totalHours = totalMinutes / 60f
 
-        val uniqueSongsExplored = effectivePlays.asSequence().map { it.first.id }.distinct().count()
-        val uniqueArtistsExplored = effectivePlays.asSequence().map { it.first.artist }.distinct().count()
+        val uniqueSongsExplored = effectiveEntries.asSequence().map { it.first.id }.distinct().count()
+        val uniqueArtistsExplored = effectiveEntries.asSequence().map { artistKey(it.first.artist) }.distinct().count()
         val favoriteSongsCount = allSongs.count { it.isFavorite }
 
-        val songPlayCounts = effectivePlays.groupingBy { it.first.id }.eachCount()
+        val songPlayCounts = effectiveEntries.groupingBy { it.first.id }.eachCount()
         val topSongs = if (songPlayCounts.isNotEmpty()) {
             songPlayCounts.entries
                 .sortedByDescending { it.value }
@@ -809,23 +875,28 @@ object RecommendationEngine {
                 }
         }
 
-        val artistPlayCounts = effectivePlays.groupingBy { it.first.artist }.eachCount()
-        val topArtists = if (artistPlayCounts.isNotEmpty()) {
-            artistPlayCounts.entries
-                .sortedByDescending { it.value }
+        val playsByArtistKey = effectiveEntries.groupBy { artistKey(it.first.artist) }
+        val topArtists = if (playsByArtistKey.isNotEmpty()) {
+            playsByArtistKey.entries
+                .sortedByDescending { it.value.size }
                 .take(5)
-                .map { (artistName, count) ->
-                    val artistPlays = effectivePlays.filter { it.first.artist == artistName }
+                .map { (aKey, artistPlays) ->
+                    val displayName = artistPlays
+                        .groupingBy { it.first.artist.trim() }
+                        .eachCount()
+                        .maxByOrNull { it.value }
+                        ?.key
+                        ?: artistPlays.first().first.artist
                     val minutes = (artistPlays.sumOf { it.first.duration } / 60_000L).coerceAtLeast(1L)
                     val topSong = artistPlays
                         .groupingBy { it.first }
                         .eachCount()
                         .maxByOrNull { it.value }
                         ?.key
-                    val libraryArtistSongs = allSongs.filter { it.artist == artistName }
+                    val libraryArtistSongs = allSongs.filter { artistKey(it.artist) == aKey }
                     ArtistStat(
-                        name = artistName,
-                        playCount = count,
+                        name = displayName,
+                        playCount = artistPlays.size,
                         minutesListened = minutes,
                         songCount = libraryArtistSongs.size,
                         topSong = topSong ?: libraryArtistSongs.firstOrNull(),
@@ -835,13 +906,19 @@ object RecommendationEngine {
                 }
         } else {
             allSongs
-                .groupBy { it.artist }
+                .groupBy { artistKey(it.artist) }
                 .entries
                 .sortedByDescending { it.value.size }
                 .take(5)
-                .map { (artistName, artistSongs) ->
+                .map { (_, artistSongs) ->
+                    val displayName = artistSongs
+                        .groupingBy { it.artist.trim() }
+                        .eachCount()
+                        .maxByOrNull { it.value }
+                        ?.key
+                        ?: artistSongs.first().artist
                     ArtistStat(
-                        name = artistName,
+                        name = displayName,
                         playCount = 0,
                         minutesListened = 0L,
                         songCount = artistSongs.size,
@@ -851,8 +928,47 @@ object RecommendationEngine {
                 }
         }
 
-        val genreSource = if (effectivePlays.isNotEmpty()) {
-            effectivePlays.mapNotNull { GenreNormalizer.normalize(it.first.genre) }
+        // Top Albums (escludendo "Album sconosciuto" se presenti album reali)
+        val validAlbumEntries = effectiveEntries.filter {
+            !it.first.album.equals(LocalMetadataCleaner.UNKNOWN_ALBUM, ignoreCase = true)
+        }
+        val topAlbums = if (validAlbumEntries.isNotEmpty()) {
+            validAlbumEntries
+                .groupBy { "${it.first.album.trim().lowercase(Locale.ROOT)}|${artistKey(it.first.artist)}" }
+                .entries
+                .sortedByDescending { it.value.size }
+                .take(3)
+                .map { (_, plays) ->
+                    val sample = plays.first().first
+                    AlbumStat(
+                        name = sample.album,
+                        artist = sample.artist,
+                        playCount = plays.size,
+                        minutesListened = (plays.sumOf { it.first.duration } / 60_000L).coerceAtLeast(1L),
+                        artworkUri = plays.firstNotNullOfOrNull { it.first.albumArtUri }
+                    )
+                }
+        } else {
+            allSongs
+                .filter { !it.album.equals(LocalMetadataCleaner.UNKNOWN_ALBUM, ignoreCase = true) }
+                .groupBy { "${it.album.trim().lowercase(Locale.ROOT)}|${artistKey(it.artist)}" }
+                .entries
+                .sortedByDescending { it.value.size }
+                .take(3)
+                .map { (_, songsInAlbum) ->
+                    val sample = songsInAlbum.first()
+                    AlbumStat(
+                        name = sample.album,
+                        artist = sample.artist,
+                        playCount = 0,
+                        minutesListened = (songsInAlbum.sumOf { it.duration } / 60_000L).coerceAtLeast(1L),
+                        artworkUri = songsInAlbum.firstNotNullOfOrNull { it.albumArtUri }
+                    )
+                }
+        }
+
+        val genreSource = if (effectiveEntries.isNotEmpty()) {
+            effectiveEntries.mapNotNull { GenreNormalizer.normalize(it.first.genre) }
         } else {
             allSongs.mapNotNull { GenreNormalizer.normalize(it.genre) }
         }
@@ -870,15 +986,147 @@ object RecommendationEngine {
                 )
             }
 
-        val (peakTitle, peakSubtitle) = computePeakListeningPeriod(effectivePlays.map { it.second })
+        val timestamps = effectiveEntries.map { it.second }
+        val (timeOfDayDistribution, peakHour, peakPeriodPair) = computeTimeOfDayDistribution(timestamps)
+        val (peakTitle, peakSubtitle) = peakPeriodPair
+        val (favoriteWeekday, weekdayDistribution) = computeWeekdayDistribution(timestamps)
+        val longestStreakDays = computeLongestStreakDays(timestamps)
+
+        // Giorni attivi & Giorno record
+        val cal = Calendar.getInstance()
+        val playsByDay = HashMap<Long, MutableList<Pair<Song, Long>>>()
+        for ((song, ts, _) in effectiveEntries) {
+            val dayIdx = localEpochDay(cal, ts)
+            playsByDay.getOrPut(dayIdx) { mutableListOf() }.add(song to ts)
+        }
+        val activeDays = playsByDay.size
+        val avgMinutesPerActiveDay = if (activeDays > 0) (totalMinutes / activeDays).toInt().coerceAtLeast(1) else 0
+        var peakDayLabel = ""
+        var peakDayPlays = 0
+        var peakDayMinutes = 0L
+        var mostRepeatedDaySongTitle: String? = null
+        var mostRepeatedDaySongArtist: String? = null
+        var mostRepeatedDayCount = 0
+
+        for ((_, dayList) in playsByDay) {
+            if (dayList.size > peakDayPlays) {
+                peakDayPlays = dayList.size
+                peakDayMinutes = (dayList.sumOf { it.first.duration } / 60_000L).coerceAtLeast(1L)
+                cal.timeInMillis = dayList.first().second
+                val dayOfMonth = cal.get(Calendar.DAY_OF_MONTH)
+                val shortMonth = italianMonths.getOrElse(cal.get(Calendar.MONTH)) { "" }.take(3)
+                peakDayLabel = "$dayOfMonth $shortMonth"
+            }
+            val topSongInDay = dayList.groupingBy { it.first.id }.eachCount().maxByOrNull { it.value }
+            if (topSongInDay != null && topSongInDay.value > mostRepeatedDayCount) {
+                mostRepeatedDayCount = topSongInDay.value
+                val songObj = songMap[topSongInDay.key]
+                mostRepeatedDaySongTitle = songObj?.title
+                mostRepeatedDaySongArtist = songObj?.artist
+            }
+        }
+        if (mostRepeatedDayCount < 2) {
+            mostRepeatedDaySongTitle = null
+            mostRepeatedDaySongArtist = null
+            mostRepeatedDayCount = 0
+        }
+
+        // Binge artist consecutivo
+        var longestBingeName: String? = null
+        var longestBingeCount = 0
+        var currentBingeKey = ""
+        var currentBingeDisplay = ""
+        var currentBingeCount = 0
+        for ((song, _, _) in effectiveEntries) {
+            val key = artistKey(song.artist)
+            if (key == currentBingeKey) {
+                currentBingeCount++
+            } else {
+                currentBingeKey = key
+                currentBingeDisplay = song.artist
+                currentBingeCount = 1
+            }
+            if (currentBingeCount > longestBingeCount &&
+                !currentBingeDisplay.equals(LocalMetadataCleaner.UNKNOWN_ARTIST, ignoreCase = true)
+            ) {
+                longestBingeCount = currentBingeCount
+                longestBingeName = currentBingeDisplay
+            }
+        }
+        if (longestBingeCount < 3) {
+            longestBingeName = null
+            longestBingeCount = 0
+        }
+
+        val topArtistShare = if (totalPlays > 0 && topArtists.isNotEmpty()) {
+            topArtists.first().playCount.toFloat() / totalPlays.toFloat()
+        } else 0f
+        val topArtistSharePercent = (topArtistShare * 100f).roundToInt()
+        val topArtistFanBadge = when {
+            topArtists.isEmpty() || totalPlays == 0 -> ""
+            topArtistSharePercent >= 35 -> "Top 0,5% Superfan"
+            topArtistSharePercent >= 20 -> "Top 1% Fan"
+            topArtistSharePercent >= 12 -> "Top 5% Fan"
+            else -> "Ascoltatore Fedele"
+        }
+
+        val weightedYears = if (effectiveEntries.isNotEmpty()) {
+            effectiveEntries.mapNotNull { it.first.year?.takeIf { y -> y in 1900..2100 } }
+        } else {
+            allSongs.mapNotNull { it.year?.takeIf { y -> y in 1900..2100 } }
+        }
+        val (averageReleaseYear, dominantDecade, eraBadge) = computeMusicalEra(weightedYears)
+
+        val averageCompletionPercent = if (effectiveEntries.isNotEmpty()) {
+            effectiveEntries.map { it.third.coerceIn(0, 100) }.average().roundToInt()
+        } else 0
+
+        val libraryCoveragePercent = if (allSongs.isNotEmpty()) {
+            ((uniqueSongsExplored.toFloat() / allSongs.size.toFloat()) * 100f)
+                .roundToInt()
+                .coerceIn(0, 100)
+        } else 0
+
+        val diversityScore = computeDiversityScore(
+            totalPlays = totalPlays,
+            uniqueSongs = uniqueSongsExplored,
+            uniqueArtists = uniqueArtistsExplored,
+            genrePercentages = topGenres.map { it.percentage }
+        )
+
+        val funTimeComparison = computeFunTimeComparison(totalMinutes)
+        val (musicAuraLabel, musicAuraColors) = computeMusicAura(
+            topGenres = topGenres.map { it.name },
+            peakHour = peakHour
+        )
+
         val (personalityTitle, personalityDesc) = computePersonality(
             totalPlays = totalPlays,
             uniqueSongs = uniqueSongsExplored,
             uniqueArtists = uniqueArtistsExplored,
             favoriteCount = favoriteSongsCount,
-            topArtistShare = if (totalPlays > 0 && topArtists.isNotEmpty()) {
-                topArtists.first().playCount.toFloat() / totalPlays.toFloat()
-            } else 0f
+            topArtistShare = topArtistShare
+        )
+
+        val funFacts = buildWrappedFunFacts(
+            totalPlays = totalPlays,
+            totalMinutes = totalMinutes,
+            longestStreakDays = longestStreakDays,
+            peakDayLabel = peakDayLabel,
+            peakDayPlays = peakDayPlays,
+            favoriteWeekday = favoriteWeekday,
+            mostRepeatedDaySongTitle = mostRepeatedDaySongTitle,
+            mostRepeatedDayCount = mostRepeatedDayCount,
+            longestBingeName = longestBingeName,
+            longestBingeCount = longestBingeCount,
+            dominantDecade = dominantDecade,
+            averageReleaseYear = averageReleaseYear,
+            libraryCoveragePercent = libraryCoveragePercent,
+            uniqueSongsExplored = uniqueSongsExplored,
+            libraryTotalSongs = allSongs.size,
+            averageCompletionPercent = averageCompletionPercent,
+            topArtistName = topArtists.firstOrNull()?.name,
+            topArtistSharePercent = topArtistSharePercent
         )
 
         return WrappedStats(
@@ -893,24 +1141,131 @@ object RecommendationEngine {
             peakPeriodTitle = peakTitle,
             peakPeriodSubtitle = peakSubtitle,
             personalityTitle = personalityTitle,
-            personalityDescription = personalityDesc
+            personalityDescription = personalityDesc,
+            totalHours = totalHours,
+            activeDays = activeDays,
+            avgMinutesPerActiveDay = avgMinutesPerActiveDay,
+            longestStreakDays = longestStreakDays,
+            peakDayLabel = peakDayLabel,
+            peakDayPlays = peakDayPlays,
+            peakDayMinutes = peakDayMinutes,
+            peakHour = peakHour,
+            favoriteWeekday = favoriteWeekday,
+            weekdayDistribution = weekdayDistribution,
+            timeOfDayDistribution = timeOfDayDistribution,
+            topAlbums = topAlbums,
+            topArtistSharePercent = topArtistSharePercent,
+            topArtistFanBadge = topArtistFanBadge,
+            mostRepeatedDaySongTitle = mostRepeatedDaySongTitle,
+            mostRepeatedDaySongArtist = mostRepeatedDaySongArtist,
+            mostRepeatedDayCount = mostRepeatedDayCount,
+            longestArtistBingeName = longestBingeName,
+            longestArtistBingeCount = longestBingeCount,
+            averageReleaseYear = averageReleaseYear,
+            dominantDecade = dominantDecade,
+            eraBadge = eraBadge,
+            averageCompletionPercent = averageCompletionPercent,
+            libraryCoveragePercent = libraryCoveragePercent,
+            diversityScore = diversityScore,
+            funTimeComparison = funTimeComparison,
+            musicAuraLabel = musicAuraLabel,
+            musicAuraColors = musicAuraColors,
+            funFacts = funFacts
         )
     }
 
-    private fun computePeakListeningPeriod(timestamps: List<Long>): Pair<String, String> {
+    internal fun computeLongestStreakDays(timestamps: List<Long>): Int {
+        if (timestamps.isEmpty()) return 0
+        val cal = Calendar.getInstance()
+        val uniqueDays = timestamps
+            .map { localEpochDay(cal, it) }
+            .distinct()
+            .sorted()
+        var best = 1
+        var current = 1
+        for (i in 1 until uniqueDays.size) {
+            if (uniqueDays[i] == uniqueDays[i - 1] + 1L) {
+                current++
+                if (current > best) best = current
+            } else {
+                current = 1
+            }
+        }
+        return best
+    }
+
+    internal fun computeWeekdayDistribution(timestamps: List<Long>): Pair<String, List<WeekdayStat>> {
+        val dayMeta = listOf(
+            Calendar.MONDAY to ("Lun" to "Lunedì"),
+            Calendar.TUESDAY to ("Mar" to "Martedì"),
+            Calendar.WEDNESDAY to ("Mer" to "Mercoledì"),
+            Calendar.THURSDAY to ("Gio" to "Giovedì"),
+            Calendar.FRIDAY to ("Ven" to "Venerdì"),
+            Calendar.SATURDAY to ("Sab" to "Sabato"),
+            Calendar.SUNDAY to ("Dom" to "Domenica")
+        )
+        val counts = IntArray(7)
+        val cal = Calendar.getInstance()
+        for (ts in timestamps) {
+            cal.timeInMillis = ts
+            val idx = when (cal.get(Calendar.DAY_OF_WEEK)) {
+                Calendar.MONDAY -> 0
+                Calendar.TUESDAY -> 1
+                Calendar.WEDNESDAY -> 2
+                Calendar.THURSDAY -> 3
+                Calendar.FRIDAY -> 4
+                Calendar.SATURDAY -> 5
+                else -> 6
+            }
+            counts[idx]++
+        }
+        val maxCount = counts.maxOrNull()?.coerceAtLeast(1) ?: 1
+        val list = dayMeta.mapIndexed { idx, (_, labels) ->
+            WeekdayStat(
+                shortLabel = labels.first,
+                fullLabel = labels.second,
+                playCount = counts[idx],
+                ratio = if (timestamps.isEmpty()) 0f else counts[idx].toFloat() / maxCount.toFloat()
+            )
+        }
+        val fav = if (timestamps.isEmpty()) {
+            ""
+        } else {
+            val bestIdx = counts.indices.maxByOrNull { counts[it] } ?: 0
+            dayMeta[bestIdx].second.second
+        }
+        return fav to list
+    }
+
+    internal fun computeTimeOfDayDistribution(
+        timestamps: List<Long>
+    ): Triple<List<TimeSlotStat>, Int?, Pair<String, String>> {
         if (timestamps.isEmpty()) {
-            return "Pronto per iniziare" to "Ascolta qualche brano per scoprire i tuoi orari preferiti"
+            val emptySlots = listOf(
+                TimeSlotStat("Mattina", "06-12", 0, 0f),
+                TimeSlotStat("Pomeriggio", "12-18", 0, 0f),
+                TimeSlotStat("Sera", "18-23", 0, 0f),
+                TimeSlotStat("Notte", "23-06", 0, 0f)
+            )
+            return Triple(
+                emptySlots,
+                null,
+                "Pronto per iniziare" to "Ascolta qualche brano per scoprire i tuoi orari preferiti"
+            )
         }
 
         var morning = 0
         var afternoon = 0
         var evening = 0
         var night = 0
+        val hourCounts = IntArray(24)
         val cal = Calendar.getInstance()
 
         for (ts in timestamps) {
             cal.timeInMillis = ts
-            when (cal.get(Calendar.HOUR_OF_DAY)) {
+            val hour = cal.get(Calendar.HOUR_OF_DAY)
+            hourCounts[hour]++
+            when (hour) {
                 in 6..11 -> morning++
                 in 12..17 -> afternoon++
                 in 18..22 -> evening++
@@ -918,12 +1273,222 @@ object RecommendationEngine {
             }
         }
 
-        return when (maxOf(morning, afternoon, evening, night)) {
+        val total = timestamps.size.toFloat().coerceAtLeast(1f)
+        val slots = listOf(
+            TimeSlotStat("Mattina", "06-12", morning, morning / total),
+            TimeSlotStat("Pomeriggio", "12-18", afternoon, afternoon / total),
+            TimeSlotStat("Sera", "18-23", evening, evening / total),
+            TimeSlotStat("Notte", "23-06", night, night / total)
+        )
+        val peakHour = hourCounts.indices.maxByOrNull { hourCounts[it] }
+        val peakPair = when (maxOf(morning, afternoon, evening, night)) {
             morning -> "Mattiniero Sonoro" to "Dai il meglio tra le 06:00 e le 12:00 ($morning ascolti)"
             afternoon -> "Ritmo Pomeridiano" to "La tua fascia d'oro è il pomeriggio ($afternoon ascolti)"
             evening -> "Aura Serale" to "Ami rilassarti con la musica di sera ($evening ascolti)"
             else -> "Nottambulo della Musica" to "Le tue sessioni migliori avengono di notte ($night ascolti)"
         }
+        return Triple(slots, peakHour, peakPair)
+    }
+
+    internal fun computeFunTimeComparison(totalMinutes: Long): String = when {
+        totalMinutes <= 0L -> "Premi play per iniziare la tua storia sonora"
+        totalMinutes < 45L -> "Come l'ascolto completo di un disco da vinile"
+        totalMinutes < 120L -> "Più lungo di una partita di calcio o di un live set"
+        totalMinutes < 360L -> {
+            val movies = (totalMinutes / 110L).coerceAtLeast(1L)
+            "Equivale a $movies film interi al cinema senza pause"
+        }
+        totalMinutes < 1440L -> {
+            val hours = (totalMinutes / 60L).coerceAtLeast(1L)
+            "Come un volo intercontinentale di $hours ore con le cuffie"
+        }
+        else -> {
+            val days = (totalMinutes / 1440L).coerceAtLeast(1L)
+            "Oltre $days giorni interi di musica non-stop"
+        }
+    }
+
+    internal fun computeDiversityScore(
+        totalPlays: Int,
+        uniqueSongs: Int,
+        uniqueArtists: Int,
+        genrePercentages: List<Float>
+    ): Int {
+        if (totalPlays <= 0) return 0
+        val songRatio = (uniqueSongs.toDouble() / totalPlays.toDouble()).coerceIn(0.0, 1.0)
+        val artistVariety = ((uniqueArtists.toDouble() / maxOf(1, uniqueSongs).toDouble()) * 0.5 +
+            (uniqueArtists.toDouble() / 15.0).coerceAtMost(1.0) * 0.5).coerceIn(0.0, 1.0)
+
+        val genreEntropy = when {
+            genrePercentages.size <= 1 -> if (genrePercentages.size == 1) 0.2 else 0.0
+            else -> {
+                val sumP = genrePercentages.sum().coerceAtLeast(0.0001f)
+                var h = 0.0
+                for (rawP in genrePercentages) {
+                    val p = (rawP / sumP).toDouble()
+                    if (p > 0.0) h -= p * ln(p)
+                }
+                (h / ln(genrePercentages.size.toDouble())).coerceIn(0.0, 1.0)
+            }
+        }
+
+        val combined = (songRatio * 30.0) + (artistVariety * 35.0) + (genreEntropy * 35.0)
+        return combined.roundToInt().coerceIn(5, 100)
+    }
+
+    internal fun computeMusicAura(
+        topGenres: List<String>,
+        peakHour: Int?
+    ): Pair<String, List<Long>> {
+        val isNight = peakHour != null && (peakHour >= 22 || peakHour < 6)
+        val primary = topGenres.firstOrNull()
+        return when (primary) {
+            GenreNormalizer.ELETTRONICA -> if (isNight) {
+                "Neon Sintetico" to listOf(0xFF00E5FFL, 0xFF7358FFL, 0xFFE8115BL)
+            } else {
+                "Pulsazione Elettrica" to listOf(0xFF1ED760L, 0xFF00B4D8L, 0xFF7358FFL)
+            }
+            GenreNormalizer.ROCK, GenreNormalizer.METAL ->
+                "Fiamma Ribelle" to listOf(0xFFE13300L, 0xFFE8115BL, 0xFF7358FFL)
+            GenreNormalizer.HIP_HOP_RAP ->
+                "Vibrazione Urbana" to listOf(0xFFBC5900L, 0xFFFFB703L, 0xFF7358FFL)
+            GenreNormalizer.POP ->
+                "Luce Cristallina" to listOf(0xFFE8115BL, 0xFFFF6B9DL, 0xFF1ED760L)
+            GenreNormalizer.INDIE_ALT ->
+                "Nebulosa Indie" to listOf(0xFF7358FFL, 0xFF4CC9F0L, 0xFF1ED760L)
+            GenreNormalizer.JAZZ_BLUES, GenreNormalizer.RNB_SOUL ->
+                "Velluto Notturno" to listOf(0xFF9D4EDDL, 0xFFE0AAFFL, 0xFF0D73ECL)
+            GenreNormalizer.LATINO, GenreNormalizer.REGGAE_SKA ->
+                "Onda Solare" to listOf(0xFFFB8500L, 0xFF1ED760L, 0xFFE8115BL)
+            GenreNormalizer.CLASSICA, GenreNormalizer.FOLK_CANTAUTORI, GenreNormalizer.COLONNE_SONORE ->
+                "Armonia Dorata" to listOf(0xFF0D73ECL, 0xFF56CFE1L, 0xFF7358FFL)
+            else -> if (isNight) {
+                "Frequenza Notturna" to listOf(0xFF450AF5L, 0xFF7358FFL, 0xFF1ED760L)
+            } else {
+                "Spettro Smeraldo" to listOf(0xFF1ED760L, 0xFF0D73ECL, 0xFF7358FFL)
+            }
+        }
+    }
+
+    internal fun computeMusicalEra(weightedYears: List<Int>): Triple<Int?, String?, String> {
+        val valid = weightedYears.filter { it in 1900..2100 }
+        if (valid.isEmpty()) return Triple(null, null, "Esploratore Senza Tempo")
+
+        val avgYear = valid.average().roundToInt()
+        val topDecade = valid
+            .groupingBy { (it / 10) * 10 }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
+        val decadeLabel = topDecade?.let { "Anni $it" }
+
+        val badge = when {
+            avgYear < 1985 -> "Anima Vintage"
+            avgYear < 2000 -> "Nostalgico '90"
+            avgYear < 2010 -> "Generazione 2000"
+            avgYear < 2020 -> "Sound Moderno"
+            else -> "Sulla Cresta dell'Onda"
+        }
+        return Triple(avgYear, decadeLabel, badge)
+    }
+
+    private fun localEpochDay(cal: Calendar, timestampMs: Long): Long {
+        cal.timeInMillis = timestampMs
+        val offset = cal.timeZone.getOffset(timestampMs)
+        return (timestampMs + offset) / 86_400_000L
+    }
+
+    private fun buildWrappedFunFacts(
+        totalPlays: Int,
+        totalMinutes: Long,
+        longestStreakDays: Int,
+        peakDayLabel: String,
+        peakDayPlays: Int,
+        favoriteWeekday: String,
+        mostRepeatedDaySongTitle: String?,
+        mostRepeatedDayCount: Int,
+        longestBingeName: String?,
+        longestBingeCount: Int,
+        dominantDecade: String?,
+        averageReleaseYear: Int?,
+        libraryCoveragePercent: Int,
+        uniqueSongsExplored: Int,
+        libraryTotalSongs: Int,
+        averageCompletionPercent: Int,
+        topArtistName: String?,
+        topArtistSharePercent: Int
+    ): List<WrappedFunFact> {
+        val facts = mutableListOf<WrappedFunFact>()
+        if (longestStreakDays >= 2) {
+            facts.add(
+                WrappedFunFact(
+                    tag = "COSTANZA",
+                    title = "$longestStreakDays giorni di fila senza saltarne uno",
+                    detail = "La tua striscia musicale più lunga in questo periodo.",
+                    accentColor = 0xFF1ED760L
+                )
+            )
+        }
+        if (mostRepeatedDaySongTitle != null && mostRepeatedDayCount >= 2) {
+            facts.add(
+                WrappedFunFact(
+                    tag = "IN LOOP",
+                    title = "\"$mostRepeatedDaySongTitle\" per $mostRepeatedDayCount volte in un giorno",
+                    detail = "Quando una traccia ti prende, il tasto repeat non ha tregua.",
+                    accentColor = 0xFFE8115BL
+                )
+            )
+        }
+        if (longestBingeName != null && longestBingeCount >= 3) {
+            facts.add(
+                WrappedFunFact(
+                    tag = "MARATONA ARTISTA",
+                    title = "$longestBingeCount brani consecutivi di $longestBingeName",
+                    detail = "La tua immersione più profonda in un singolo artista.",
+                    accentColor = 0xFF7358FFL
+                )
+            )
+        }
+        if (peakDayLabel.isNotBlank() && peakDayPlays > 0) {
+            facts.add(
+                WrappedFunFact(
+                    tag = "GIORNO RECORD",
+                    title = "Il $peakDayLabel hai toccato $peakDayPlays ascolti",
+                    detail = if (favoriteWeekday.isNotBlank()) {
+                        "Il tuo giorno settimanale preferito in assoluto è il $favoriteWeekday."
+                    } else {
+                        "La giornata con l'intensità sonora più alta ($totalMinutes min totali nel periodo)."
+                    },
+                    accentColor = 0xFF0D73ECL
+                )
+            )
+        }
+        if (dominantDecade != null && averageReleaseYear != null) {
+            facts.add(
+                WrappedFunFact(
+                    tag = "CAPSULA TEMPORALE",
+                    title = "Il tuo cuore batte per gli $dominantDecade",
+                    detail = "L'anno medio dei tuoi brani è il $averageReleaseYear.",
+                    accentColor = 0xFFBC5900L
+                )
+            )
+        }
+        if (totalPlays > 0 && libraryTotalSongs > 0) {
+            val detail = if (!topArtistName.isNullOrBlank() && topArtistSharePercent > 0) {
+                "Hai esplorato $uniqueSongsExplored/$libraryTotalSongs brani locali ($libraryCoveragePercent%) • Completamento medio $averageCompletionPercent%."
+            } else {
+                "Hai ascoltato il $libraryCoveragePercent% della tua libreria con completamento medio del $averageCompletionPercent%."
+            }
+            facts.add(
+                WrappedFunFact(
+                    tag = "ESPLORAZIONE & FEDELTÀ",
+                    title = "$libraryCoveragePercent% della libreria esplorata",
+                    detail = detail,
+                    accentColor = 0xFF148A08L
+                )
+            )
+        }
+        return facts.take(6)
     }
 
     private fun computePersonality(

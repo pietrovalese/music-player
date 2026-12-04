@@ -1,6 +1,12 @@
 package com.pietro.musicplayer.ui.home
 
 import android.net.Uri
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
@@ -24,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -205,11 +213,28 @@ fun HomeScreen(
                             )
                         }
                     }
-                    IconButton(onClick = { viewModel.syncLibrary() }) {
+                    val isEnriching = metadataSyncState is MetadataSyncState.Enriching
+                    val refreshRotation = if (isEnriching) {
+                        val infiniteTransition = rememberInfiniteTransition(label = "metadata_sync_spin")
+                        val angle by infiniteTransition.animateFloat(
+                            initialValue = 0f,
+                            targetValue = 360f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(durationMillis = 900, easing = LinearEasing),
+                                repeatMode = RepeatMode.Restart
+                            ),
+                            label = "refresh_rotation"
+                        )
+                        angle
+                    } else {
+                        0f
+                    }
+                    IconButton(onClick = { viewModel.syncLibraryAndEnrichMetadata() }) {
                         Icon(
                             Icons.Default.Refresh,
-                            contentDescription = "Sincronizza libreria",
-                            tint = SpotifyWhite
+                            contentDescription = "Sincronizza e aggiorna metadati",
+                            tint = if (isEnriching) SpotifyGreen else SpotifyWhite,
+                            modifier = Modifier.graphicsLayer { rotationZ = refreshRotation }
                         )
                     }
                 }
@@ -236,33 +261,70 @@ fun HomeScreen(
                     }
                 }
 
-                val syncState = metadataSyncState
-                if (syncState is MetadataSyncState.Enriching) {
-                    Spacer(Modifier.height(10.dp))
-                    Surface(
-                        color = SpotifyMedGrey,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.padding(horizontal = 16.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                when (val syncState = metadataSyncState) {
+                    is MetadataSyncState.Enriching -> {
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            color = SpotifyMedGrey,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp)
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = SpotifyGreen
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Aggiornamento metadati (${syncState.processed}/${syncState.total})...",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SpotifyWhite,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = SpotifyGreen
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Aggiornamento metadati (${syncState.processed}/${syncState.total})...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SpotifyWhite,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
+
+                    is MetadataSyncState.Completed -> {
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            color = SpotifyMedGrey,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = SpotifyGreen,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                val completionText = if (syncState.checkedCount == 0) {
+                                    "Libreria sincronizzata • Metadati già aggiornati"
+                                } else {
+                                    "Metadati aggiornati (${syncState.updatedCount}/${syncState.checkedCount} brani)"
+                                }
+                                Text(
+                                    text = completionText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SpotifyWhite,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    MetadataSyncState.Idle -> Unit
                 }
             }
         }

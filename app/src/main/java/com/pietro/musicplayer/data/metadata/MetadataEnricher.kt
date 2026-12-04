@@ -10,6 +10,7 @@ import com.pietro.musicplayer.domain.metadata.LocalMetadataCleaner
 import com.pietro.musicplayer.domain.metadata.MetadataMatchScorer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,10 @@ sealed interface MetadataSyncState {
     data class Enriching(
         val processed: Int,
         val total: Int,
+        val updatedCount: Int
+    ) : MetadataSyncState
+    data class Completed(
+        val checkedCount: Int,
         val updatedCount: Int
     ) : MetadataSyncState
 }
@@ -48,7 +53,11 @@ class MetadataEnricher @Inject constructor(
 
         try {
             val pending = songDao.getSongsNeedingMetadataEnrichment()
-            if (pending.isEmpty()) return@withContext
+            if (pending.isEmpty()) {
+                _state.value = MetadataSyncState.Completed(checkedCount = 0, updatedCount = 0)
+                delay(2_500L)
+                return@withContext
+            }
 
             val now = System.currentTimeMillis()
             val sevenDaysAgo = now - SEVEN_DAYS_MS
@@ -155,6 +164,12 @@ class MetadataEnricher @Inject constructor(
                     updatedCount = updatedCount
                 )
             }
+
+            _state.value = MetadataSyncState.Completed(
+                checkedCount = processed,
+                updatedCount = updatedCount
+            )
+            delay(3_000L)
         } finally {
             _state.value = MetadataSyncState.Idle
             mutex.unlock()
