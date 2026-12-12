@@ -19,6 +19,7 @@ import com.pietro.musicplayer.domain.model.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -36,7 +37,9 @@ class MusicRepository @Inject constructor(
 
     // --- Canzoni ---
     val allSongs: Flow<List<Song>> =
-        songDao.getAllSongs().map { list -> list.map { it.toDomain() } }
+        songDao.getAllSongs()
+            .map { list -> list.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
 
     fun searchSongs(query: String): Flow<List<Song>> =
         songDao.searchSongs(query).map { list -> list.map { it.toDomain() } }

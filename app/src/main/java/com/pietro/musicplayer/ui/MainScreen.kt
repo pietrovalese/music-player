@@ -7,28 +7,51 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.pietro.musicplayer.R
 import com.pietro.musicplayer.data.mapper.toDomain
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.pietro.musicplayer.domain.recommendation.WrappedAvailability
 import com.pietro.musicplayer.ui.home.HomeScreen
 import com.pietro.musicplayer.ui.library.CollectionDestination
@@ -68,6 +91,24 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
     val autoCheckUpdates by viewModel.autoCheckUpdates.collectAsState()
     val albums by viewModel.albums.collectAsState()
     val artists by viewModel.artists.collectAsState()
+    val isAppReady by viewModel.isAppReady.collectAsState()
+
+    var splashDismissed by remember { mutableStateOf(false) }
+    val splashStartTimeMs = remember { System.currentTimeMillis() }
+
+    LaunchedEffect(isAppReady) {
+        if (isAppReady && !splashDismissed) {
+            val elapsed = System.currentTimeMillis() - splashStartTimeMs
+            val remaining = 260L - elapsed
+            if (remaining > 0L) delay(remaining)
+            splashDismissed = true
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        delay(2_500L)
+        splashDismissed = true
+    }
 
     val currentSongId = playerState.currentMediaItem?.mediaId?.toLongOrNull()
     val isCurrentFavorite = currentSongId != null && currentSongId in favoriteSongIds
@@ -89,7 +130,10 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
 
     LaunchedEffect(Unit) {
         viewModel.refreshWrappedAvailability()
-        viewModel.checkForUpdatesOnStart()
+        launch {
+            delay(2_500L)
+            viewModel.checkForUpdatesOnStart()
+        }
         val hasPermission = ContextCompat.checkSelfPermission(
             context,
             audioPermission
@@ -97,6 +141,7 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
         if (hasPermission) {
             viewModel.syncLibraryIfNeeded()
         } else {
+            viewModel.markInitialLoadReadyWithoutPermission()
             permissionLauncher.launch(audioPermission)
         }
     }
@@ -305,6 +350,101 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
                 onDismiss = { viewModel.dismissUpdateNotice() }
             )
         }
+
+        AnimatedVisibility(
+            visible = !splashDismissed,
+            exit = fadeOut(animationSpec = tween(durationMillis = 300)) +
+                scaleOut(targetScale = 1.05f, animationSpec = tween(durationMillis = 300))
+        ) {
+            AppSplashOverlay()
+        }
+    }
+}
+
+@Composable
+private fun AppSplashOverlay() {
+    var showProgressHint by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(450L)
+        showProgressHint = true
+    }
+
+    val pulse = rememberInfiniteTransition(label = "splash_glow")
+    val glowScale by pulse.animateFloat(
+        initialValue = 0.94f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1_100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "splash_glow_scale"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SpotifyBlack)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .size(164.dp)
+                        .graphicsLayer {
+                            scaleX = glowScale
+                            scaleY = glowScale
+                        }
+                        .clip(CircleShape)
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    SpotifyGreen.copy(alpha = 0.28f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                )
+                Image(
+                    painter = painterResource(id = R.drawable.spotify_logo),
+                    contentDescription = "Spotify",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .size(96.dp)
+                        .clip(CircleShape)
+                )
+            }
+
+            AnimatedVisibility(
+                visible = showProgressHint,
+                enter = fadeIn(animationSpec = tween(durationMillis = 250))
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(top = 28.dp)
+                ) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .width(120.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                        color = SpotifyGreen,
+                        trackColor = SpotifyMedGrey
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "Caricamento libreria...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SpotifyLightGrey
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -323,6 +463,24 @@ private fun DestinationDetailHost(
     val madeForYou by viewModel.madeForYou.collectAsState()
     val albums by viewModel.albums.collectAsState()
     val artists by viewModel.artists.collectAsState()
+    val isAppReady by viewModel.isAppReady.collectAsState()
+
+    var splashDismissed by remember { mutableStateOf(false) }
+    val splashStartTimeMs = remember { System.currentTimeMillis() }
+
+    LaunchedEffect(isAppReady) {
+        if (isAppReady && !splashDismissed) {
+            val elapsed = System.currentTimeMillis() - splashStartTimeMs
+            val remaining = 260L - elapsed
+            if (remaining > 0L) delay(remaining)
+            splashDismissed = true
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        delay(2_500L)
+        splashDismissed = true
+    }
     val genres by viewModel.genres.collectAsState()
 
     when (destination) {

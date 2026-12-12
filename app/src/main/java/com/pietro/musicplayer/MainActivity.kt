@@ -18,7 +18,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        playerController.ensureConnected()
         setContent {
             MusicPlayerTheme {
                 MainScreen()
@@ -28,6 +27,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        playerController.ensureConnected()
+        window.decorView.post {
+            playerController.ensureConnected()
+        }
     }
 }

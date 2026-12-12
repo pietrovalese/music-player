@@ -24,6 +24,7 @@ import com.pietro.musicplayer.update.UpdateUiState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -31,8 +32,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -124,21 +128,51 @@ class LibraryViewModel @Inject constructor(
     private val _hasSyncedOnce = MutableStateFlow(false)
     private var lastSyncTimestampMs = 0L
 
-    // Flussi condivisi tenuti attivi (Eagerly) per evitare stop/ricalcoli su navigazione
-    val allSongs: StateFlow<List<Song>> =
+    private val _catalogReady = MutableStateFlow(false)
+    private val _recommendationsReady = MutableStateFlow(false)
+    private val _hasNonEmptyDbSongs = MutableStateFlow(false)
+    private val _hasCompletedInitialSync = MutableStateFlow(false)
+    private val _skipInitialSyncWait = MutableStateFlow(false)
+
+    val isAppReady: StateFlow<Boolean> =
+        combine(
+            _catalogReady,
+            _recommendationsReady,
+            _hasNonEmptyDbSongs,
+            _hasCompletedInitialSync,
+            _skipInitialSyncWait
+        ) { catalogReady, recsReady, hasSongs, syncDone, skipWait ->
+            catalogReady && recsReady && (hasSongs || syncDone || skipWait)
+        }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    private val songsDbFlow =
         repository.allSongs
             .distinctUntilChanged()
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .onEach { list ->
+                if (list.isNotEmpty()) {
+                    _hasNonEmptyDbSongs.value = true
+                }
+            }
+            .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
 
-    val allPlayHistory: StateFlow<List<PlayHistoryEntity>> =
+    private val playHistoryDbFlow =
         repository.allPlayHistory
             .distinctUntilChanged()
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
+
+    // Flussi condivisi tenuti attivi (Eagerly) per evitare stop/ricalcoli su navigazione
+    val allSongs: StateFlow<List<Song>> =
+        songsDbFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val allPlayHistory: StateFlow<List<PlayHistoryEntity>> =
+        playHistoryDbFlow.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val playlists: StateFlow<List<PlaylistWithSongs>> =
         repository.allPlaylists
             .distinctUntilChanged()
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val songById: StateFlow<Map<Long, Song>> =
         allSongs
@@ -178,7 +212,7 @@ class LibraryViewModel @Inject constructor(
             .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val libraryCatalog: StateFlow<LibraryCatalog> =
-        allSongs
+        songsDbFlow
             .distinctUntilChanged { old, new ->
                 old.size == new.size && old.indices.all { i ->
                     val a = old[i]
@@ -197,6 +231,7 @@ class LibraryViewModel @Inject constructor(
                 }
             }
             .map { list -> buildLibraryCatalog(list) }
+            .onEach { _catalogReady.value = true }
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.Eagerly, LibraryCatalog())
 
@@ -217,11 +252,12 @@ class LibraryViewModel @Inject constructor(
 
     private val recommendationSnapshot: StateFlow<RecommendationSnapshot> =
         combine(
-            allSongs,
-            allPlayHistory.debounce(500L)
+            songsDbFlow,
+            playHistoryDbFlow.debounceAfterFirst(500L)
         ) { songsList, history ->
             RecommendationEngine.computeSnapshot(songsList, history)
         }
+            .onEach { _recommendationsReady.value = true }
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.Eagerly, RecommendationSnapshot())
 
@@ -256,7 +292,7 @@ class LibraryViewModel @Inject constructor(
         recentSongs
             .map { list -> list.mapIndexed { index, song -> song.id to index }.toMap() }
             .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     val sortedLibrarySongs: StateFlow<List<Song>> =
         combine(allSongs, _librarySortOrder, recentOrderMapFlow, _librarySearchQuery) { list, order, recentMap, query ->
@@ -269,7 +305,7 @@ class LibraryViewModel @Inject constructor(
             sortSongs(filtered, order, recentMap)
         }
             .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val sortedLibraryFavorites: StateFlow<List<Song>> =
         combine(favoriteSongs, _librarySortOrder, recentOrderMapFlow, _librarySearchQuery) { list, order, recentMap, query ->
@@ -282,7 +318,7 @@ class LibraryViewModel @Inject constructor(
             sortSongs(filtered, order, recentMap)
         }
             .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val sortedLibraryPlaylists: StateFlow<List<PlaylistWithSongs>> =
         combine(playlists, _librarySortOrder, _librarySearchQuery) { list, order, query ->
@@ -298,7 +334,7 @@ class LibraryViewModel @Inject constructor(
             }
         }
             .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val sortedLibraryArtists: StateFlow<List<Artist>> =
         combine(artists, _librarySortOrder, recentOrderMapFlow, _librarySearchQuery) { list, order, recentMap, query ->
@@ -318,7 +354,7 @@ class LibraryViewModel @Inject constructor(
             }
         }
             .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val sortedLibraryAlbums: StateFlow<List<Album>> =
         combine(albums, _librarySortOrder, recentOrderMapFlow, _librarySearchQuery) { list, order, recentMap, query ->
@@ -340,7 +376,7 @@ class LibraryViewModel @Inject constructor(
             }
         }
             .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val wrappedStats: StateFlow<WrappedStats> =
         combine(allSongs, allPlayHistory, _wrappedAvailability) { songsList, history, availability ->
@@ -600,12 +636,32 @@ class LibraryViewModel @Inject constructor(
         }
     }
 
+    private fun <T> Flow<T>.debounceAfterFirst(timeoutMillis: Long): Flow<T> = flow {
+        var emittedFirst = false
+        debounce {
+            if (!emittedFirst) {
+                emittedFirst = true
+                0L
+            } else {
+                timeoutMillis
+            }
+        }.collect { emit(it) }
+    }
+
+    fun markInitialLoadReadyWithoutPermission() {
+        _skipInitialSyncWait.value = true
+    }
+
     fun syncLibraryIfNeeded(force: Boolean = false) {
         if (!force && _hasSyncedOnce.value) return
         _hasSyncedOnce.value = true
         lastSyncTimestampMs = System.currentTimeMillis()
         viewModelScope.launch {
-            repository.syncLibrary()
+            try {
+                repository.syncLibrary()
+            } finally {
+                _hasCompletedInitialSync.value = true
+            }
         }
     }
 

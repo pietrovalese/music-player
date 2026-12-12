@@ -52,10 +52,6 @@ class PlayerController @Inject constructor(
     private val _playedSongEvents = MutableSharedFlow<Long>(extraBufferCapacity = 8)
     val playedSongEvents: SharedFlow<Long> = _playedSongEvents.asSharedFlow()
 
-    init {
-        ensureConnected()
-    }
-
     private fun getMediaItem(song: Song): MediaItem =
         mediaItemCache.getOrPut(song.id) { song.toMediaItem() }
 
