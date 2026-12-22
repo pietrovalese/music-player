@@ -13,6 +13,13 @@ import kotlin.math.ln
 import kotlin.math.roundToInt
 
 @Immutable
+enum class StatsPreviewRange(val label: String) {
+    CURRENT_MONTH("Questo mese"),
+    CURRENT_YEAR("Quest'anno"),
+    ALL_TIME("Di sempre")
+}
+
+@Immutable
 sealed interface WrappedAvailability {
     data object Hidden : WrappedAvailability
 
@@ -28,6 +35,14 @@ sealed interface WrappedAvailability {
         val periodLabel: String,
         val fromTimestamp: Long,
         val toTimestamp: Long
+    ) : WrappedAvailability
+
+    data class LivePreview(
+        val title: String,
+        val periodLabel: String,
+        val fromTimestamp: Long,
+        val toTimestamp: Long,
+        val range: StatsPreviewRange
     ) : WrappedAvailability
 }
 
@@ -241,6 +256,56 @@ object RecommendationEngine {
         }
 
         return WrappedAvailability.Hidden
+    }
+
+    fun buildLivePreviewAvailability(
+        range: StatsPreviewRange,
+        nowMs: Long = System.currentTimeMillis()
+    ): WrappedAvailability.LivePreview {
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+        val year = cal.get(Calendar.YEAR)
+        val month = cal.get(Calendar.MONTH)
+        val monthName = italianMonths.getOrElse(month) { "Mese" }
+
+        return when (range) {
+            StatsPreviewRange.CURRENT_MONTH -> {
+                val startCal = Calendar.getInstance().apply {
+                    timeInMillis = nowMs
+                    set(Calendar.DAY_OF_MONTH, 1)
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                WrappedAvailability.LivePreview(
+                    title = "Statistiche di $monthName",
+                    periodLabel = "$monthName $year (in corso)",
+                    fromTimestamp = startCal.timeInMillis,
+                    toTimestamp = nowMs,
+                    range = range
+                )
+            }
+            StatsPreviewRange.CURRENT_YEAR -> {
+                val startCal = Calendar.getInstance().apply {
+                    set(year, Calendar.JANUARY, 1, 0, 0, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                WrappedAvailability.LivePreview(
+                    title = "Statistiche $year",
+                    periodLabel = "Anno $year (in corso)",
+                    fromTimestamp = startCal.timeInMillis,
+                    toTimestamp = nowMs,
+                    range = range
+                )
+            }
+            StatsPreviewRange.ALL_TIME -> WrappedAvailability.LivePreview(
+                title = "Statistiche di sempre",
+                periodLabel = "Tutto lo storico",
+                fromTimestamp = 0L,
+                toTimestamp = nowMs,
+                range = range
+            )
+        }
     }
 
     fun emptyWrappedStats(): WrappedStats = WrappedStats(

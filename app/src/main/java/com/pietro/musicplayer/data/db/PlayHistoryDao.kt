@@ -11,6 +11,9 @@ interface PlayHistoryDao {
     @Query("SELECT * FROM play_history ORDER BY playedAt DESC")
     fun getAllPlayHistory(): Flow<List<PlayHistoryEntity>>
 
+    @Query("SELECT * FROM play_history ORDER BY playedAt DESC")
+    suspend fun getAllPlayHistoryOnce(): List<PlayHistoryEntity>
+
     @Query("SELECT songId FROM play_history ORDER BY playedAt DESC LIMIT :limit")
     fun getRecentSongIds(limit: Int = 30): Flow<List<Long>>
 

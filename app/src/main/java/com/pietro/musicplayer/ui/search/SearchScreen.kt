@@ -115,6 +115,7 @@ fun SearchScreen(
             val wrappedTitle = when (val avail = wrappedAvailability) {
                 is WrappedAvailability.Monthly -> avail.title
                 is WrappedAvailability.Yearly -> avail.title
+                is WrappedAvailability.LivePreview -> avail.title
                 WrappedAvailability.Hidden -> "Il tuo Wrapped"
             }
             tiles.add(
