@@ -29,8 +29,35 @@ interface SongDao {
     @Query("UPDATE songs SET isFavorite = :isFavorite WHERE id = :songId")
     suspend fun setFavorite(songId: Long, isFavorite: Boolean)
 
+    @Query("SELECT * FROM songs WHERE id = :songId LIMIT 1")
+    suspend fun getSongByIdOnce(songId: Long): SongEntity?
+
     @Query("SELECT * FROM songs WHERE metadataStatus IN (0, 3) ORDER BY dateAdded DESC")
     suspend fun getSongsNeedingMetadataEnrichment(): List<SongEntity>
+
+    @Query(
+        """
+        INSERT OR IGNORE INTO playlist_song_cross_ref (playlistId, songId, addedAt)
+        SELECT playlistId, :newSongId, addedAt
+        FROM playlist_song_cross_ref
+        WHERE songId = :oldSongId
+        """
+    )
+    suspend fun copyPlaylistsToReplacement(oldSongId: Long, newSongId: Long)
+
+    @Query("UPDATE play_history SET songId = :newSongId WHERE songId = :oldSongId")
+    suspend fun remapPlayHistoryToReplacement(oldSongId: Long, newSongId: Long)
+
+    @Query("DELETE FROM playlist_song_cross_ref WHERE songId = :oldSongId")
+    suspend fun deletePlaylistLinksForSong(oldSongId: Long)
+
+    @Transaction
+    suspend fun replaceSongPreservingRelations(oldSongId: Long, replacement: SongEntity) {
+        upsertSongs(listOf(replacement))
+        copyPlaylistsToReplacement(oldSongId, replacement.id)
+        remapPlayHistoryToReplacement(oldSongId, replacement.id)
+        deletePlaylistLinksForSong(oldSongId)
+    }
 
     @Query(
         """
