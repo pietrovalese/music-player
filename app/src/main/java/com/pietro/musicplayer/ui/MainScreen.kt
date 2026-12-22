@@ -60,6 +60,7 @@ import com.pietro.musicplayer.ui.library.LibraryViewModel
 import com.pietro.musicplayer.ui.library.MiniPlayer
 import com.pietro.musicplayer.ui.library.SpotifyCollectionDetailScreen
 import com.pietro.musicplayer.ui.player.PlayerScreen
+import com.pietro.musicplayer.ui.profile.ProfileSettingsSheet
 import com.pietro.musicplayer.ui.search.SearchScreen
 import com.pietro.musicplayer.ui.theme.*
 import com.pietro.musicplayer.ui.update.OtaUpdateDialog
@@ -81,11 +82,13 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
     var showWrappedModal by remember { mutableStateOf(false) }
     var openWrappedStory by remember { mutableStateOf(false) }
     var showPlayer by remember { mutableStateOf(false) }
+    var showProfileSheet by remember { mutableStateOf(false) }
     var showUpdateSettingsDialog by remember { mutableStateOf(false) }
 
     val playerState by viewModel.playerState.collectAsState()
+    val allSongs by viewModel.allSongs.collectAsState()
     val favoriteSongIds by viewModel.favoriteSongIds.collectAsState()
-    val wrappedAvailability by viewModel.wrappedAvailability.collectAsState()
+    val activeWrappedAvailability by viewModel.activeWrappedAvailability.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
     val githubRepo by viewModel.githubRepo.collectAsState()
     val autoCheckUpdates by viewModel.autoCheckUpdates.collectAsState()
@@ -163,8 +166,8 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(wrappedAvailability) {
-        if (wrappedAvailability is WrappedAvailability.Hidden && showWrappedModal) {
+    LaunchedEffect(activeWrappedAvailability) {
+        if (activeWrappedAvailability is WrappedAvailability.Hidden && showWrappedModal) {
             showWrappedModal = false
         }
     }
@@ -241,15 +244,17 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
                             viewModel = viewModel,
                             onOpenCollection = { dest -> activeDestination = dest },
                             onOpenWrapped = { startStory ->
+                                viewModel.closeStatsPreview()
                                 openWrappedStory = startStory
                                 showWrappedModal = true
                             },
-                            onOpenUpdates = { showUpdateSettingsDialog = true }
+                            onOpenProfileSettings = { showProfileSheet = true }
                         )
                         Tab.Search -> SearchScreen(
                             viewModel = viewModel,
                             onOpenCollection = { dest -> activeDestination = dest },
                             onOpenWrapped = { startStory ->
+                                viewModel.closeStatsPreview()
                                 openWrappedStory = startStory
                                 showWrappedModal = true
                             }
@@ -264,7 +269,7 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
         }
 
         AnimatedVisibility(
-            visible = showWrappedModal && wrappedAvailability !is WrappedAvailability.Hidden,
+            visible = showWrappedModal && activeWrappedAvailability !is WrappedAvailability.Hidden,
             enter = slideInVertically(
                 animationSpec = tween(durationMillis = 280),
                 initialOffsetY = { it }
@@ -276,15 +281,20 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
         ) {
             WrappedScreen(
                 viewModel = viewModel,
-                availability = wrappedAvailability,
+                availability = activeWrappedAvailability,
                 isActive = showWrappedModal,
                 startInStoryMode = openWrappedStory,
                 onStoryModeConsumed = { openWrappedStory = false },
+                onSelectPreviewRange = { range -> viewModel.selectStatsPreviewRange(range) },
                 onOpenCollection = { dest ->
                     showWrappedModal = false
+                    viewModel.closeStatsPreview()
                     activeDestination = dest
                 },
-                onDismiss = { showWrappedModal = false }
+                onDismiss = {
+                    showWrappedModal = false
+                    viewModel.closeStatsPreview()
+                }
             )
         }
 
@@ -323,6 +333,26 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
                         selectedTab = Tab.Library
                     }
                 }
+            )
+        }
+
+        if (showProfileSheet) {
+            ProfileSettingsSheet(
+                totalSongs = allSongs.size,
+                favoriteSongs = favoriteSongIds.size,
+                currentVersion = viewModel.currentAppVersion,
+                updateState = updateState,
+                onOpenStatsPreview = { range ->
+                    showProfileSheet = false
+                    viewModel.openStatsPreview(range)
+                    openWrappedStory = false
+                    showWrappedModal = true
+                },
+                onOpenUpdates = {
+                    showProfileSheet = false
+                    showUpdateSettingsDialog = true
+                },
+                onDismiss = { showProfileSheet = false }
             )
         }
 

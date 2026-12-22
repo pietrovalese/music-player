@@ -28,6 +28,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -67,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.pietro.musicplayer.R
+import com.pietro.musicplayer.domain.recommendation.StatsPreviewRange
 import com.pietro.musicplayer.domain.recommendation.WrappedAvailability
 import com.pietro.musicplayer.domain.recommendation.WrappedFunFact
 import com.pietro.musicplayer.domain.recommendation.WrappedStats
@@ -89,6 +92,7 @@ fun WrappedScreen(
     isActive: Boolean = true,
     startInStoryMode: Boolean,
     onStoryModeConsumed: () -> Unit,
+    onSelectPreviewRange: (StatsPreviewRange) -> Unit = {},
     onOpenCollection: (CollectionDestination) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -108,6 +112,11 @@ fun WrappedScreen(
             availability.title,
             availability.periodLabel,
             "Il tuo intero anno musicale in sintesi (${availability.periodLabel})"
+        )
+        is WrappedAvailability.LivePreview -> Triple(
+            availability.title,
+            availability.periodLabel,
+            "Anteprima in tempo reale dei tuoi ascolti (${availability.periodLabel})"
         )
         WrappedAvailability.Hidden -> Triple("Wrapped", "", "")
     }
@@ -196,6 +205,30 @@ fun WrappedScreen(
                         color = SpotifyLightGrey,
                         modifier = Modifier.padding(horizontal = 8.dp)
                     )
+                    if (availability is WrappedAvailability.LivePreview) {
+                        Spacer(Modifier.height(12.dp))
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp)
+                        ) {
+                            items(StatsPreviewRange.entries, key = { it.name }) { range ->
+                                val selected = availability.range == range
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = if (selected) SpotifyGreen else SpotifyMedGrey,
+                                    modifier = Modifier.clickable { onSelectPreviewRange(range) }
+                                ) {
+                                    Text(
+                                        text = range.label,
+                                        color = if (selected) SpotifyBlack else SpotifyWhite,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

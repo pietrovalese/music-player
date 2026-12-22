@@ -23,7 +23,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Repeat
-import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -70,7 +70,7 @@ fun HomeScreen(
     viewModel: LibraryViewModel,
     onOpenCollection: (CollectionDestination) -> Unit,
     onOpenWrapped: (startStory: Boolean) -> Unit,
-    onOpenUpdates: () -> Unit = {}
+    onOpenProfileSettings: () -> Unit = {}
 ) {
     val allSongs by viewModel.allSongs.collectAsState()
     val favoriteSongs by viewModel.favoriteSongs.collectAsState()
@@ -170,11 +170,12 @@ fun HomeScreen(
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.spotify_logo),
-                        contentDescription = "Spotify",
+                        contentDescription = "Profilo e impostazioni",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .size(34.dp)
                             .clip(CircleShape)
+                            .clickable(onClick = onOpenProfileSettings)
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(
@@ -195,10 +196,10 @@ fun HomeScreen(
                     val hasUpdateBadge = updateState is UpdateUiState.UpdateAvailable ||
                         updateState is UpdateUiState.ReadyToInstall
                     Box {
-                        IconButton(onClick = onOpenUpdates) {
+                        IconButton(onClick = onOpenProfileSettings) {
                             Icon(
-                                Icons.Default.SystemUpdate,
-                                contentDescription = "Aggiornamenti OTA",
+                                Icons.Default.Settings,
+                                contentDescription = "Profilo e impostazioni",
                                 tint = if (hasUpdateBadge) SpotifyGreen else SpotifyWhite
                             )
                         }
@@ -368,6 +369,8 @@ fun HomeScreen(
                         "RECAP DEL MESE • ${avail.periodLabel.uppercase()}" to avail.title
                     is WrappedAvailability.Yearly ->
                         "SPOTIFY WRAPPED • ${avail.periodLabel.uppercase()}" to avail.title
+                    is WrappedAvailability.LivePreview ->
+                        "ANTEPRIMA • ${avail.periodLabel.uppercase()}" to avail.title
                     WrappedAvailability.Hidden -> "" to ""
                 }
                 WrappedHomeBanner(

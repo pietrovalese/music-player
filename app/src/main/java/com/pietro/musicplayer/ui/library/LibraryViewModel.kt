@@ -15,6 +15,7 @@ import com.pietro.musicplayer.domain.model.Song
 import com.pietro.musicplayer.domain.recommendation.RecommendationEngine
 import com.pietro.musicplayer.domain.recommendation.RecommendationSnapshot
 import com.pietro.musicplayer.domain.recommendation.SmartPlaylist
+import com.pietro.musicplayer.domain.recommendation.StatsPreviewRange
 import com.pietro.musicplayer.domain.recommendation.WrappedAvailability
 import com.pietro.musicplayer.domain.recommendation.WrappedStats
 import com.pietro.musicplayer.player.PlayerController
@@ -122,6 +123,20 @@ class LibraryViewModel @Inject constructor(
 
     private val _wrappedAvailability = MutableStateFlow(RecommendationEngine.evaluateWrappedAvailability())
     val wrappedAvailability: StateFlow<WrappedAvailability> = _wrappedAvailability.asStateFlow()
+
+    private val _previewStatsRange = MutableStateFlow<StatsPreviewRange?>(null)
+    val activeWrappedAvailability: StateFlow<WrappedAvailability> =
+        combine(_wrappedAvailability, _previewStatsRange) { autoAvailability, previewRange ->
+            if (previewRange != null) {
+                RecommendationEngine.buildLivePreviewAvailability(previewRange)
+            } else {
+                autoAvailability
+            }
+        }.stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            _wrappedAvailability.value
+        )
 
     val metadataSyncState: StateFlow<MetadataSyncState> = repository.metadataSyncState
 
@@ -379,7 +394,7 @@ class LibraryViewModel @Inject constructor(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val wrappedStats: StateFlow<WrappedStats> =
-        combine(allSongs, allPlayHistory, _wrappedAvailability) { songsList, history, availability ->
+        combine(allSongs, allPlayHistory, activeWrappedAvailability) { songsList, history, availability ->
             when (availability) {
                 WrappedAvailability.Hidden -> RecommendationEngine.emptyWrappedStats()
                 is WrappedAvailability.Monthly -> RecommendationEngine.computeWrappedStats(
@@ -389,6 +404,12 @@ class LibraryViewModel @Inject constructor(
                     toTimestamp = availability.toTimestamp
                 )
                 is WrappedAvailability.Yearly -> RecommendationEngine.computeWrappedStats(
+                    allSongs = songsList,
+                    history = history,
+                    fromTimestamp = availability.fromTimestamp,
+                    toTimestamp = availability.toTimestamp
+                )
+                is WrappedAvailability.LivePreview -> RecommendationEngine.computeWrappedStats(
                     allSongs = songsList,
                     history = history,
                     fromTimestamp = availability.fromTimestamp,
@@ -542,6 +563,18 @@ class LibraryViewModel @Inject constructor(
         _wrappedAvailability.value = RecommendationEngine.evaluateWrappedAvailability()
     }
 
+    fun openStatsPreview(range: StatsPreviewRange = StatsPreviewRange.CURRENT_MONTH) {
+        _previewStatsRange.value = range
+    }
+
+    fun selectStatsPreviewRange(range: StatsPreviewRange) {
+        _previewStatsRange.value = range
+    }
+
+    fun closeStatsPreview() {
+        _previewStatsRange.value = null
+    }
+
     fun setLibraryFilter(filter: LibraryFilter) {
         _libraryFilter.value = filter
     }
@@ -622,9 +655,10 @@ class LibraryViewModel @Inject constructor(
     fun saveWrappedTopSongsAsPlaylist() {
         val songIds = wrappedStats.value.topSongs.map { it.song.id }
         if (songIds.isEmpty()) return
-        val periodLabel = when (val avail = _wrappedAvailability.value) {
+        val periodLabel = when (val avail = activeWrappedAvailability.value) {
             is WrappedAvailability.Monthly -> avail.periodLabel
             is WrappedAvailability.Yearly -> avail.periodLabel
+            is WrappedAvailability.LivePreview -> avail.periodLabel
             WrappedAvailability.Hidden -> "Wrapped"
         }
         viewModelScope.launch {
