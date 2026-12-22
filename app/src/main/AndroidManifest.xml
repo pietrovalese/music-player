@@ -20,6 +20,13 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.MusicPlayer">
 
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+        <meta-data
+            android:name="com.google.android.gms.car.notification.SmallIcon"
+            android:resource="@drawable/ic_spotify_launcher_fg" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true">
@@ -29,13 +36,15 @@
             </intent-filter>
         </activity>
 
-        <!-- MusicService -->
+        <!-- MusicService (Media3 + Android Auto) -->
         <service
             android:name=".player.MusicService"
             android:foregroundServiceType="mediaPlayback"
             android:exported="true">
             <intent-filter>
+                <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
 
