@@ -110,4 +110,35 @@ class WrappedInsightsTest {
         assertTrue(RecommendationEngine.computeFunTimeComparison(250L).contains("film"))
         assertTrue(RecommendationEngine.computeFunTimeComparison(1_600L).contains("giorni"))
     }
+
+    @Test
+    fun `buildLivePreviewAvailability computes expected month year and all-time bounds`() {
+        val nowMs = timestampAt(2026, Calendar.DECEMBER, 22, 18)
+
+        val monthPreview = RecommendationEngine.buildLivePreviewAvailability(
+            range = StatsPreviewRange.CURRENT_MONTH,
+            nowMs = nowMs
+        )
+        assertEquals(StatsPreviewRange.CURRENT_MONTH, monthPreview.range)
+        assertEquals(timestampAt(2026, Calendar.DECEMBER, 1, 0), monthPreview.fromTimestamp)
+        assertEquals(nowMs, monthPreview.toTimestamp)
+        assertTrue(monthPreview.title.contains("Dicembre"))
+
+        val yearPreview = RecommendationEngine.buildLivePreviewAvailability(
+            range = StatsPreviewRange.CURRENT_YEAR,
+            nowMs = nowMs
+        )
+        assertEquals(StatsPreviewRange.CURRENT_YEAR, yearPreview.range)
+        assertEquals(timestampAt(2026, Calendar.JANUARY, 1, 0), yearPreview.fromTimestamp)
+        assertEquals(nowMs, yearPreview.toTimestamp)
+        assertTrue(yearPreview.title.contains("2026"))
+
+        val allTimePreview = RecommendationEngine.buildLivePreviewAvailability(
+            range = StatsPreviewRange.ALL_TIME,
+            nowMs = nowMs
+        )
+        assertEquals(StatsPreviewRange.ALL_TIME, allTimePreview.range)
+        assertEquals(0L, allTimePreview.fromTimestamp)
+        assertEquals(nowMs, allTimePreview.toTimestamp)
+    }
 }
