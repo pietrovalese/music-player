@@ -9,8 +9,10 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import java.io.ByteArrayOutputStream
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -43,7 +45,8 @@ enum class OpusQualityPreset(
 
 /**
  * Native zero-dependency audio transcoder (API 29+) using Android's hardware/software
- * MediaCodec pipeline + Catmull-Rom 48 kHz resampling + Ogg/Opus VorbisComment tagging.
+ * MediaCodec pipeline with non-blocking drain loops, 20 ms-aligned 48 kHz Opus framing,
+ * Catmull-Rom resampling, and Ogg/Opus VorbisComment tagging.
  */
 @Singleton
 class OpusAudioTranscoder @Inject constructor(
@@ -56,7 +59,8 @@ class OpusAudioTranscoder @Inject constructor(
         sourceUri: Uri,
         outputFile: File,
         preset: OpusQualityPreset,
-        tags: OpusTagMetadata
+        tags: OpusTagMetadata,
+        onProgress: (Float) -> Unit = {}
     ): Result<File> {
         if (!isSupported()) {
             return Result.failure(
@@ -64,6 +68,7 @@ class OpusAudioTranscoder @Inject constructor(
             )
         }
 
+        val coroutineCtx = currentCoroutineContext()
         val rawMuxedFile = File(outputFile.parentFile, "${outputFile.nameWithoutExtension}.raw.ogg")
         if (rawMuxedFile.exists()) rawMuxedFile.delete()
         if (outputFile.exists()) outputFile.delete()
@@ -87,6 +92,20 @@ class OpusAudioTranscoder @Inject constructor(
             val inputMime = inputFormat.getString(MediaFormat.KEY_MIME)
                 ?: return Result.failure(IllegalArgumentException("Formato audio non supportato."))
 
+            val totalDurationUs = if (inputFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                inputFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            var lastProgressEmitMs = 0L
+            fun reportProgress(ptsUs: Long, force: Boolean = false) {
+                if (totalDurationUs <= 0L) return
+                val now = System.currentTimeMillis()
+                if (!force && now - lastProgressEmitMs < PROGRESS_EMIT_INTERVAL_MS) return
+                lastProgressEmitMs = now
+                onProgress((ptsUs.toFloat() / totalDurationUs.toFloat()).coerceIn(0f, 1f))
+            }
+
             val initialSampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else {
@@ -104,6 +123,9 @@ class OpusAudioTranscoder @Inject constructor(
 
             var resampler = PcmResampler(initialSampleRate, initialChannels)
             var currentEncoderChannels = resampler.outputChannels
+            var opusFrameBytes = OPUS_FRAME_SAMPLES * currentEncoderChannels * 2
+            val pcmAccumulator = ByteArrayOutputStream(opusFrameBytes * 8)
+
             var activeEncoder: MediaCodec? = null
             var activeMuxer: MediaMuxer? = null
             var muxerTrackIndex = -1
@@ -113,15 +135,12 @@ class OpusAudioTranscoder @Inject constructor(
             var encoderInputPtsUs = 0L
             val targetRate = PcmResampler.TARGET_SAMPLE_RATE
 
-            fun ensureEncoderInitialized(sampleRate: Int, channels: Int): MediaCodec {
-                activeEncoder?.let { return it }
-                resampler = PcmResampler(sampleRate, channels)
-                currentEncoderChannels = resampler.outputChannels
-
-                val encFormat = MediaFormat.createAudioFormat(
+            fun configureOpusEncoder(channels: Int): MediaCodec {
+                val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                val vbrFormat = MediaFormat.createAudioFormat(
                     MediaFormat.MIMETYPE_AUDIO_OPUS,
                     targetRate,
-                    currentEncoderChannels
+                    channels
                 ).apply {
                     setInteger(MediaFormat.KEY_BIT_RATE, preset.bitrateKbps * 1000)
                     setInteger(
@@ -130,10 +149,31 @@ class OpusAudioTranscoder @Inject constructor(
                     )
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, ENCODER_MAX_INPUT_SIZE)
                 }
-
-                val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
-                enc.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                try {
+                    enc.configure(vbrFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (_: Exception) {
+                    // Fallback for OEM Codec2 encoders rejecting explicit KEY_BITRATE_MODE
+                    val basicFormat = MediaFormat.createAudioFormat(
+                        MediaFormat.MIMETYPE_AUDIO_OPUS,
+                        targetRate,
+                        channels
+                    ).apply {
+                        setInteger(MediaFormat.KEY_BIT_RATE, preset.bitrateKbps * 1000)
+                        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, ENCODER_MAX_INPUT_SIZE)
+                    }
+                    enc.configure(basicFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
                 enc.start()
+                return enc
+            }
+
+            fun ensureEncoderInitialized(sampleRate: Int, channels: Int): MediaCodec {
+                activeEncoder?.let { return it }
+                resampler = PcmResampler(sampleRate, channels)
+                currentEncoderChannels = resampler.outputChannels
+                opusFrameBytes = OPUS_FRAME_SAMPLES * currentEncoderChannels * 2
+
+                val enc = configureOpusEncoder(currentEncoderChannels)
                 encoder = enc
                 activeEncoder = enc
 
@@ -146,16 +186,26 @@ class OpusAudioTranscoder @Inject constructor(
                 return enc
             }
 
-            fun drainEncoder(endOfStream: Boolean) {
-                val enc = activeEncoder ?: return
-                val mux = activeMuxer ?: return
+            // Returns true if any output buffer or format change was consumed.
+            fun drainEncoder(endOfStream: Boolean): Boolean {
+                val enc = activeEncoder ?: return false
+                val mux = activeMuxer ?: return false
+                var drainedAny = false
+                var eosTries = 0
+
                 while (true) {
-                    val outIndex = enc.dequeueOutputBuffer(encBufferInfo, CODEC_TIMEOUT_US)
+                    coroutineCtx.ensureActive()
+                    val timeoutUs = if (endOfStream) EOS_DRAIN_WAIT_US else 0L
+                    val outIndex = enc.dequeueOutputBuffer(encBufferInfo, timeoutUs)
                     when {
                         outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                             if (!endOfStream) break
+                            eosTries++
+                            if (eosTries >= MAX_EOS_DRAIN_RETRIES) break
                         }
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            eosTries = 0
+                            drainedAny = true
                             if (!muxerStarted) {
                                 muxerTrackIndex = mux.addTrack(enc.outputFormat)
                                 mux.start()
@@ -163,6 +213,8 @@ class OpusAudioTranscoder @Inject constructor(
                             }
                         }
                         outIndex >= 0 -> {
+                            eosTries = 0
+                            drainedAny = true
                             val outBuf = enc.getOutputBuffer(outIndex)
                             val isConfig = (encBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             if (!isConfig && encBufferInfo.size > 0 && outBuf != null && muxerStarted) {
@@ -178,28 +230,89 @@ class OpusAudioTranscoder @Inject constructor(
                         }
                     }
                 }
+                return drainedAny
             }
 
-            fun queuePcmToEncoder(pcmBytes: ByteArray) {
-                if (pcmBytes.isEmpty()) return
+            fun queueAlignedBytesToEncoder(alignedBytes: ByteArray) {
+                if (alignedBytes.isEmpty()) return
                 val enc = ensureEncoderInitialized(initialSampleRate, initialChannels)
                 val bytesPerFrame = (currentEncoderChannels * 2).coerceAtLeast(2)
                 var offset = 0
-                while (offset < pcmBytes.size) {
-                    val inIndex = enc.dequeueInputBuffer(CODEC_TIMEOUT_US)
+                var waitRetries = 0
+
+                while (offset < alignedBytes.size) {
+                    coroutineCtx.ensureActive()
+                    val inIndex = enc.dequeueInputBuffer(0L)
                     if (inIndex >= 0) {
+                        waitRetries = 0
                         val inBuf = enc.getInputBuffer(inIndex) ?: continue
                         inBuf.clear()
-                        val chunkLen = (pcmBytes.size - offset).coerceAtMost(inBuf.remaining())
-                        val alignedLen = chunkLen - (chunkLen % bytesPerFrame)
-                        val bytesToCopy = if (alignedLen > 0) alignedLen else chunkLen
-                        inBuf.put(pcmBytes, offset, bytesToCopy)
+                        val maxChunk = minOf(
+                            alignedBytes.size - offset,
+                            inBuf.remaining(),
+                            opusFrameBytes * MAX_FRAMES_PER_INPUT_BUFFER
+                        )
+                        val alignedLen = maxChunk - (maxChunk % opusFrameBytes)
+                        val bytesToCopy = if (alignedLen > 0) alignedLen else maxChunk
+                        inBuf.put(alignedBytes, offset, bytesToCopy)
                         val frames = bytesToCopy / bytesPerFrame
                         enc.queueInputBuffer(inIndex, 0, bytesToCopy, encoderInputPtsUs, 0)
                         encoderInputPtsUs += (frames * 1_000_000L) / targetRate
                         offset += bytesToCopy
+                        drainEncoder(endOfStream = false)
+                    } else {
+                        val drained = drainEncoder(endOfStream = false)
+                        if (drained) {
+                            waitRetries = 0
+                        } else {
+                            waitRetries++
+                            if (waitRetries >= MAX_INPUT_WAIT_RETRIES) {
+                                throw IllegalStateException("Encoder Opus bloccato (timeout input).")
+                            }
+                            val retryIndex = enc.dequeueInputBuffer(IDLE_WAIT_US)
+                            if (retryIndex >= 0) {
+                                waitRetries = 0
+                                val inBuf = enc.getInputBuffer(retryIndex) ?: continue
+                                inBuf.clear()
+                                val maxChunk = minOf(
+                                    alignedBytes.size - offset,
+                                    inBuf.remaining(),
+                                    opusFrameBytes * MAX_FRAMES_PER_INPUT_BUFFER
+                                )
+                                val alignedLen = maxChunk - (maxChunk % opusFrameBytes)
+                                val bytesToCopy = if (alignedLen > 0) alignedLen else maxChunk
+                                inBuf.put(alignedBytes, offset, bytesToCopy)
+                                val frames = bytesToCopy / bytesPerFrame
+                                enc.queueInputBuffer(retryIndex, 0, bytesToCopy, encoderInputPtsUs, 0)
+                                encoderInputPtsUs += (frames * 1_000_000L) / targetRate
+                                offset += bytesToCopy
+                                drainEncoder(endOfStream = false)
+                            }
+                        }
                     }
-                    drainEncoder(endOfStream = false)
+                }
+            }
+
+            fun flushAccumulator(padPartialTail: Boolean) {
+                if (pcmAccumulator.size() <= 0) return
+                val available = pcmAccumulator.toByteArray()
+                val usableLen = available.size - (available.size % opusFrameBytes)
+
+                if (usableLen > 0) {
+                    val aligned = available.copyOfRange(0, usableLen)
+                    pcmAccumulator.reset()
+                    if (usableLen < available.size) {
+                        pcmAccumulator.write(available, usableLen, available.size - usableLen)
+                    }
+                    queueAlignedBytesToEncoder(aligned)
+                }
+
+                if (padPartialTail && pcmAccumulator.size() > 0) {
+                    val remainder = pcmAccumulator.toByteArray()
+                    pcmAccumulator.reset()
+                    val padded = ByteArray(opusFrameBytes)
+                    remainder.copyInto(padded, destinationOffset = 0)
+                    queueAlignedBytesToEncoder(padded)
                 }
             }
 
@@ -207,10 +320,14 @@ class OpusAudioTranscoder @Inject constructor(
                 val enc = activeEncoder ?: return
                 val residual = resampler.flush()
                 if (residual.isNotEmpty()) {
-                    queuePcmToEncoder(residual)
+                    pcmAccumulator.write(residual)
                 }
+                flushAccumulator(padPartialTail = true)
+
+                var waitRetries = 0
                 while (true) {
-                    val inIndex = enc.dequeueInputBuffer(CODEC_TIMEOUT_US)
+                    coroutineCtx.ensureActive()
+                    val inIndex = enc.dequeueInputBuffer(IDLE_WAIT_US)
                     if (inIndex >= 0) {
                         enc.queueInputBuffer(
                             inIndex,
@@ -221,7 +338,11 @@ class OpusAudioTranscoder @Inject constructor(
                         )
                         break
                     }
-                    drainEncoder(endOfStream = false)
+                    val drained = drainEncoder(endOfStream = false)
+                    waitRetries = if (drained) 0 else waitRetries + 1
+                    if (waitRetries >= MAX_INPUT_WAIT_RETRIES) {
+                        break
+                    }
                 }
                 drainEncoder(endOfStream = true)
             }
@@ -231,31 +352,7 @@ class OpusAudioTranscoder @Inject constructor(
             var decodedSampleRate = initialSampleRate
             var decodedChannels = initialChannels
 
-            while (!decoderDone) {
-                currentCoroutineContext().ensureActive()
-
-                if (!extractorDone) {
-                    val inIndex = decoder.dequeueInputBuffer(CODEC_TIMEOUT_US)
-                    if (inIndex >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIndex)
-                        if (inBuf != null) {
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                decoder.queueInputBuffer(
-                                    inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                extractorDone = true
-                            } else {
-                                decoder.queueInputBuffer(
-                                    inIndex, 0, sampleSize, extractor.sampleTime.coerceAtLeast(0L), 0
-                                )
-                                extractor.advance()
-                            }
-                        }
-                    }
-                }
-
-                val outIndex = decoder.dequeueOutputBuffer(decBufferInfo, CODEC_TIMEOUT_US)
+            fun handleDecoderOutput(outIndex: Int) {
                 when {
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val fmt = decoder.outputFormat
@@ -280,7 +377,13 @@ class OpusAudioTranscoder @Inject constructor(
                             val pcmChunk = ByteArray(decBufferInfo.size)
                             outBuf.get(pcmChunk)
                             val resampled = resampler.process(pcmChunk)
-                            queuePcmToEncoder(resampled)
+                            if (resampled.isNotEmpty()) {
+                                pcmAccumulator.write(resampled)
+                                if (pcmAccumulator.size() >= opusFrameBytes) {
+                                    flushAccumulator(padPartialTail = false)
+                                }
+                            }
+                            reportProgress(decBufferInfo.presentationTimeUs)
                         }
                         decoder.releaseOutputBuffer(outIndex, false)
                         if ((decBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -290,7 +393,50 @@ class OpusAudioTranscoder @Inject constructor(
                 }
             }
 
+            while (!decoderDone) {
+                coroutineCtx.ensureActive()
+                var didWork = false
+
+                if (!extractorDone) {
+                    val inIndex = decoder.dequeueInputBuffer(0L)
+                    if (inIndex >= 0) {
+                        didWork = true
+                        val inBuf = decoder.getInputBuffer(inIndex)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                decoder.queueInputBuffer(
+                                    inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                extractorDone = true
+                            } else {
+                                decoder.queueInputBuffer(
+                                    inIndex, 0, sampleSize, extractor.sampleTime.coerceAtLeast(0L), 0
+                                )
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIndex = decoder.dequeueOutputBuffer(decBufferInfo, 0L)
+                if (outIndex != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    didWork = true
+                    handleDecoderOutput(outIndex)
+                }
+
+                if (!didWork && !decoderDone) {
+                    val waitIndex = decoder.dequeueOutputBuffer(decBufferInfo, IDLE_WAIT_US)
+                    if (waitIndex != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        handleDecoderOutput(waitIndex)
+                    } else if (activeEncoder != null) {
+                        drainEncoder(endOfStream = false)
+                    }
+                }
+            }
+
             sendEncoderEos()
+            reportProgress(totalDurationUs, force = true)
 
             if (muxerStarted && wroteSample) {
                 activeMuxer?.stop()
@@ -309,8 +455,9 @@ class OpusAudioTranscoder @Inject constructor(
                 return Result.failure(IllegalStateException("Verifica integrità Opus fallita."))
             }
 
+            onProgress(1f)
             return Result.success(outputFile)
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             outputFile.delete()
             throw e
         } catch (e: Exception) {
@@ -357,8 +504,14 @@ class OpusAudioTranscoder @Inject constructor(
     }
 
     private companion object {
-        const val CODEC_TIMEOUT_US = 10_000L
+        const val IDLE_WAIT_US = 2_000L
+        const val EOS_DRAIN_WAIT_US = 5_000L
+        const val MAX_EOS_DRAIN_RETRIES = 120
+        const val MAX_INPUT_WAIT_RETRIES = 200
+        const val OPUS_FRAME_SAMPLES = 960 // 20 ms at 48 kHz
+        const val MAX_FRAMES_PER_INPUT_BUFFER = 4
         const val ENCODER_MAX_INPUT_SIZE = 64 * 1024
         const val MIN_VALID_OPUS_BYTES = 1_024L
+        const val PROGRESS_EMIT_INTERVAL_MS = 120L
     }
 }

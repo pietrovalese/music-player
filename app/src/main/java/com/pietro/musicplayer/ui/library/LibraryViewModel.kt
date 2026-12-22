@@ -795,6 +795,8 @@ class LibraryViewModel @Inject constructor(
     fun testSingleOpusConversion(item: ConvertibleSongItem) =
         spaceOptimizerManager.testSingleTrack(item)
 
+    fun cancelOpusTest() = spaceOptimizerManager.cancelTestTrack()
+
     fun discardOpusTest() = spaceOptimizerManager.discardTestTrack()
 
     fun confirmOpusTestReplacement() = spaceOptimizerManager.confirmTestTrackReplacement()

@@ -334,6 +334,7 @@ fun SpaceOptimizerScreen(
             // ─── Indicatore Test in corso / Card Confronto A/B ────────────────
             if (state.isTestingTrack) {
                 item(key = "opt_testing_loader") {
+                    val pct = (state.testProgress * 100f).toInt().coerceIn(0, 100)
                     Surface(
                         color = SpotifyMedGrey,
                         shape = RoundedCornerShape(12.dp),
@@ -341,20 +342,33 @@ fun SpaceOptimizerScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = SpotifyGreen
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                "Conversione brano di prova in Opus (${state.selectedPreset.label})...",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SpotifyWhite
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "Conversione di prova (${state.selectedPreset.label}) • $pct%",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = SpotifyWhite,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { viewModel.cancelOpusTest() }) {
+                                    Text("Annulla", color = Color(0xFFFF8A80))
+                                }
+                            }
+                            LinearProgressIndicator(
+                                progress = { state.testProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = SpotifyGreen,
+                                trackColor = SpotifyDarkGrey
                             )
                         }
                     }

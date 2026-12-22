@@ -80,6 +80,7 @@ data class SpaceOptimizerUiState(
     val isSupportedOnDevice: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
     val isScanning: Boolean = false,
     val isTestingTrack: Boolean = false,
+    val testProgress: Float = 0f,
     val totalLibraryBytes: Long = 0L,
     val convertibleSongs: List<ConvertibleSongItem> = emptyList(),
     val alreadyOpusCount: Int = 0,
@@ -98,6 +99,7 @@ class SpaceOptimizerManager @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var conversionJob: Job? = null
+    private var testJob: Job? = null
 
     private val _uiState = MutableStateFlow(SpaceOptimizerUiState())
     val uiState: StateFlow<SpaceOptimizerUiState> = _uiState.asStateFlow()
@@ -194,9 +196,10 @@ class SpaceOptimizerManager @Inject constructor(
             _uiState.update { it.copy(statusMessage = "La conversione nativa in Opus richiede Android 10 o superiore.") }
             return
         }
+        testJob?.cancel()
         discardTestTrack()
-        scope.launch {
-            _uiState.update { it.copy(isTestingTrack = true, statusMessage = null) }
+        testJob = scope.launch {
+            _uiState.update { it.copy(isTestingTrack = true, testProgress = 0f, statusMessage = null) }
             val testDir = File(context.cacheDir, "opus_test").apply { mkdirs() }
             val tempFile = File(testDir, "test_${item.song.id}_${preset.bitrateKbps}.ogg")
             val tags = OpusTagMetadata(
@@ -207,32 +210,58 @@ class SpaceOptimizerManager @Inject constructor(
                 year = item.song.year,
                 trackNumber = item.song.trackNumber
             )
-            val result = transcoder.transcodeToOpus(item.song.uri, tempFile, preset, tags)
-            result.fold(
-                onSuccess = { outFile ->
-                    _uiState.update {
-                        it.copy(
-                            isTestingTrack = false,
-                            testResult = SingleTrackTestResult(
-                                originalItem = item,
-                                tempOpusFile = outFile,
-                                opusSizeBytes = outFile.length(),
-                                bitrateKbps = preset.bitrateKbps
-                            ),
-                            statusMessage = "Test pronto! Confronta la qualità di Opus con l'originale."
-                        )
+            try {
+                val result = transcoder.transcodeToOpus(
+                    sourceUri = item.song.uri,
+                    outputFile = tempFile,
+                    preset = preset,
+                    tags = tags,
+                    onProgress = { progress ->
+                        _uiState.update { state -> state.copy(testProgress = progress) }
                     }
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            isTestingTrack = false,
-                            statusMessage = "Test fallito: ${err.message ?: "codec non disponibile"}"
-                        )
+                )
+                result.fold(
+                    onSuccess = { outFile ->
+                        _uiState.update {
+                            it.copy(
+                                isTestingTrack = false,
+                                testProgress = 1f,
+                                testResult = SingleTrackTestResult(
+                                    originalItem = item,
+                                    tempOpusFile = outFile,
+                                    opusSizeBytes = outFile.length(),
+                                    bitrateKbps = preset.bitrateKbps
+                                ),
+                                statusMessage = "Test pronto! Confronta la qualità di Opus con l'originale."
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update {
+                            it.copy(
+                                isTestingTrack = false,
+                                testProgress = 0f,
+                                statusMessage = "Test fallito: ${err.message ?: "codec non disponibile"}"
+                            )
+                        }
                     }
+                )
+            } catch (_: CancellationException) {
+                if (tempFile.exists()) tempFile.delete()
+                _uiState.update {
+                    it.copy(
+                        isTestingTrack = false,
+                        testProgress = 0f,
+                        statusMessage = "Test annullato."
+                    )
                 }
-            )
+            }
         }
+    }
+
+    fun cancelTestTrack() {
+        testJob?.cancel()
+        testJob = null
     }
 
     fun discardTestTrack() {
