@@ -270,6 +270,49 @@ class PlayerController @Inject constructor(
         }
     }
 
+    /**
+     * Plays a temporary local audio file (e.g. single-track Opus quality test) using a non-numeric
+     * mediaId so play history and Wrapped statistics remain untouched.
+     */
+    fun playTemporaryAudio(
+        uri: android.net.Uri,
+        title: String,
+        artist: String,
+        artworkUri: android.net.Uri?
+    ) {
+        val tempItem = MediaItem.Builder()
+            .setMediaId("opus_test_${uri.hashCode()}")
+            .setUri(uri)
+            .setRequestMetadata(
+                MediaItem.RequestMetadata.Builder()
+                    .setMediaUri(uri)
+                    .build()
+            )
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setArtist(artist)
+                    .setArtworkUri(artworkUri)
+                    .build()
+            )
+            .build()
+
+        _playbackPosition.value = 0L
+        _playerState.value = _playerState.value.copy(
+            queue = emptyList(),
+            currentQueueIndex = 0,
+            currentMediaItem = tempItem,
+            contextTitle = "Test qualità Opus",
+            playbackError = null
+        )
+
+        withController { ctrl ->
+            ctrl.setMediaItem(tempItem, 0L)
+            ctrl.prepare()
+            ctrl.play()
+        }
+    }
+
     fun togglePlayPause() {
         withController { ctrl ->
             if (ctrl.isPlaying) {

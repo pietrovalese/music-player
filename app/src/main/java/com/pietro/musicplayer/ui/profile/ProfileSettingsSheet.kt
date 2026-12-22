@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Insights
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -35,6 +36,7 @@ fun ProfileSettingsSheet(
     currentVersion: String,
     updateState: UpdateUiState,
     onOpenStatsPreview: (StatsPreviewRange) -> Unit,
+    onOpenSpaceOptimizer: () -> Unit,
     onOpenUpdates: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -170,6 +172,54 @@ fun ProfileSettingsSheet(
                             }
                         }
                     }
+                }
+            }
+
+            // ─── Sezione Ottimizza Spazio (Opus) ──────────────────────────────
+            Surface(
+                color = SpotifyMedGrey,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onOpenSpaceOptimizer)
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF00E5FF).copy(alpha = 0.2f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Storage,
+                            contentDescription = null,
+                            tint = Color(0xFF00E5FF),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Ottimizza spazio (Opus)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = SpotifyWhite
+                        )
+                        Text(
+                            text = "Testa o converti MP3 in Opus mantenendo qualità e playlist",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SpotifyLightGrey
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = null,
+                        tint = SpotifyLightGrey
+                    )
                 }
             }
 
