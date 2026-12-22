@@ -61,6 +61,7 @@ import com.pietro.musicplayer.ui.library.MiniPlayer
 import com.pietro.musicplayer.ui.library.SpotifyCollectionDetailScreen
 import com.pietro.musicplayer.ui.player.PlayerScreen
 import com.pietro.musicplayer.ui.profile.ProfileSettingsSheet
+import com.pietro.musicplayer.ui.profile.SpaceOptimizerScreen
 import com.pietro.musicplayer.ui.search.SearchScreen
 import com.pietro.musicplayer.ui.theme.*
 import com.pietro.musicplayer.ui.update.OtaUpdateDialog
@@ -83,6 +84,7 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
     var openWrappedStory by remember { mutableStateOf(false) }
     var showPlayer by remember { mutableStateOf(false) }
     var showProfileSheet by remember { mutableStateOf(false) }
+    var showSpaceOptimizer by remember { mutableStateOf(false) }
     var showUpdateSettingsDialog by remember { mutableStateOf(false) }
 
     val playerState by viewModel.playerState.collectAsState()
@@ -348,11 +350,33 @@ fun MainScreen(viewModel: LibraryViewModel = hiltViewModel()) {
                     openWrappedStory = false
                     showWrappedModal = true
                 },
+                onOpenSpaceOptimizer = {
+                    showProfileSheet = false
+                    showSpaceOptimizer = true
+                },
                 onOpenUpdates = {
                     showProfileSheet = false
                     showUpdateSettingsDialog = true
                 },
                 onDismiss = { showProfileSheet = false }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = showSpaceOptimizer,
+            enter = slideInVertically(
+                animationSpec = tween(durationMillis = 280),
+                initialOffsetY = { it }
+            ),
+            exit = slideOutVertically(
+                animationSpec = tween(durationMillis = 240),
+                targetOffsetY = { it }
+            )
+        ) {
+            SpaceOptimizerScreen(
+                viewModel = viewModel,
+                isActive = showSpaceOptimizer,
+                onDismiss = { showSpaceOptimizer = false }
             )
         }
 

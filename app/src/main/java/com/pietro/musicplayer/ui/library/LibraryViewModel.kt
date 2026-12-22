@@ -4,6 +4,11 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.pietro.musicplayer.data.converter.ConvertibleSongItem
+import com.pietro.musicplayer.data.converter.OpusQualityPreset
+import com.pietro.musicplayer.data.converter.SingleTrackTestResult
+import com.pietro.musicplayer.data.converter.SpaceOptimizerManager
+import com.pietro.musicplayer.data.converter.SpaceOptimizerUiState
 import com.pietro.musicplayer.data.db.PlayHistoryEntity
 import com.pietro.musicplayer.data.db.PlaylistEntity
 import com.pietro.musicplayer.data.db.PlaylistWithSongs
@@ -103,7 +108,8 @@ enum class LibrarySortOrder(val label: String) {
 class LibraryViewModel @Inject constructor(
     private val repository: MusicRepository,
     private val playerController: PlayerController,
-    private val appUpdateManager: AppUpdateManager
+    private val appUpdateManager: AppUpdateManager,
+    private val spaceOptimizerManager: SpaceOptimizerManager
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -431,6 +437,8 @@ class LibraryViewModel @Inject constructor(
     val githubRepo: StateFlow<String> = appUpdateManager.githubRepo
     val autoCheckUpdates: StateFlow<Boolean> = appUpdateManager.autoCheckUpdates
     val currentAppVersion: String = appUpdateManager.getCurrentVersionInfo().first
+
+    val spaceOptimizerState: StateFlow<SpaceOptimizerUiState> = spaceOptimizerManager.uiState
 
     init {
         viewModelScope.launch {
@@ -774,4 +782,48 @@ class LibraryViewModel @Inject constructor(
         appUpdateManager.saveSettings(repo, autoCheck)
 
     fun dismissUpdateNotice() = appUpdateManager.dismissNotice()
+
+    // ─── Space Optimizer (Opus) ───────────────────────────────────────────────
+
+    fun refreshSpaceAnalysis() {
+        viewModelScope.launch { spaceOptimizerManager.refreshAnalysis() }
+    }
+
+    fun setOpusQualityPreset(preset: OpusQualityPreset) =
+        spaceOptimizerManager.setQualityPreset(preset)
+
+    fun testSingleOpusConversion(item: ConvertibleSongItem) =
+        spaceOptimizerManager.testSingleTrack(item)
+
+    fun discardOpusTest() = spaceOptimizerManager.discardTestTrack()
+
+    fun confirmOpusTestReplacement() = spaceOptimizerManager.confirmTestTrackReplacement()
+
+    fun startBatchOpusConversion(items: List<ConvertibleSongItem>) =
+        spaceOptimizerManager.startBatchConversion(items)
+
+    fun cancelOpusConversion() = spaceOptimizerManager.cancelBatchConversion()
+
+    fun completeOpusOriginalsDeletion(songIds: List<Long>) =
+        spaceOptimizerManager.completeOriginalsDeletion(songIds)
+
+    fun clearSpaceOptimizerMessage() = spaceOptimizerManager.clearStatusMessage()
+
+    fun playOpusTestFile(result: SingleTrackTestResult) {
+        playerController.playTemporaryAudio(
+            uri = Uri.fromFile(result.tempOpusFile),
+            title = "${result.originalItem.song.title} (Opus ${result.bitrateKbps}k)",
+            artist = result.originalItem.song.artist,
+            artworkUri = result.originalItem.song.albumArtUri
+        )
+    }
+
+    fun playOriginalForComparison(item: ConvertibleSongItem) {
+        playerController.playTemporaryAudio(
+            uri = item.song.uri,
+            title = "${item.song.title} (${item.formatLabel} originale)",
+            artist = item.song.artist,
+            artworkUri = item.song.albumArtUri
+        )
+    }
 }
