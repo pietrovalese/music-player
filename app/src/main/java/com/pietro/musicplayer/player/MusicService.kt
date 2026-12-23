@@ -43,6 +43,7 @@ class MusicService : MediaLibraryService() {
 
     private lateinit var player: ExoPlayer
     private lateinit var mediaSession: MediaLibrarySession
+    private lateinit var bitmapLoader: AutoBitmapLoader
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val retriedMediaIds = mutableSetOf<String>()
 
@@ -113,6 +114,7 @@ class MusicService : MediaLibraryService() {
         )
 
         val sessionExtras = Bundle().apply {
+            putBoolean(AndroidAutoMediaTree.EXTRA_CONTENT_STYLE_SUPPORTED, true)
             putBoolean(AndroidAutoMediaTree.EXTRA_SEARCH_SUPPORTED, true)
             putInt(
                 MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
@@ -124,9 +126,11 @@ class MusicService : MediaLibraryService() {
             )
         }
 
+        bitmapLoader = AutoBitmapLoader(this)
         mediaSession = MediaLibrarySession.Builder(this, player, MusicLibraryCallback())
             .setSessionActivity(pendingIntent)
             .setSessionExtras(sessionExtras)
+            .setBitmapLoader(bitmapLoader)
             .build()
     }
 
@@ -136,6 +140,7 @@ class MusicService : MediaLibraryService() {
     override fun onDestroy() {
         serviceScope.cancel()
         mediaSession.release()
+        bitmapLoader.release()
         player.release()
         super.onDestroy()
     }
@@ -188,14 +193,29 @@ class MusicService : MediaLibraryService() {
 
     private inner class MusicLibraryCallback : MediaLibrarySession.Callback {
 
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult =
+            MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS)
+                .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
+                .build()
+
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<MediaItem>> {
-            val rootItem = autoMediaTree.getRootItem()
+            val isRecent = params?.isRecent == true
+            val rootItem = if (isRecent) {
+                autoMediaTree.getRecentRootItem()
+            } else {
+                autoMediaTree.getRootItem()
+            }
             val rootParams = LibraryParams.Builder()
-                .setExtras(rootItem.mediaMetadata.extras ?: Bundle())
+                .setRecent(isRecent)
+                .setExtras(Bundle(rootItem.mediaMetadata.extras ?: Bundle()))
                 .build()
             return Futures.immediateFuture(LibraryResult.ofItem(rootItem, rootParams))
         }
@@ -260,16 +280,10 @@ class MusicService : MediaLibraryService() {
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
             mediaItems: List<MediaItem>
-        ): ListenableFuture<List<MediaItem>> {
-            val resolvedItems = mediaItems.map { item ->
-                val resolvedUri = item.localConfiguration?.uri ?: item.requestMetadata.mediaUri
-                if (resolvedUri != null) {
-                    item.buildUpon().setUri(resolvedUri).build()
-                } else {
-                    item
-                }
-            }
-            return Futures.immediateFuture(resolvedItems)
+        ): ListenableFuture<List<MediaItem>> = asyncFuture(
+            fallback = { mediaItems }
+        ) {
+            autoMediaTree.resolveAddedItems(mediaItems)
         }
 
         override fun onSetMediaItems(

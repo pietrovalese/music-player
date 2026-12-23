@@ -62,4 +62,11 @@ class AndroidAutoMediaTreeTest {
         assertEquals(listOf(10, 20, 30), smallWindow)
         assertEquals(1, smallIdx)
     }
+
+    @Test
+    fun `root and extra constants match Android Auto contract`() {
+        assertEquals("auto_recent_root", AndroidAutoMediaTree.RECENT_ROOT_ID)
+        assertEquals("android.media.browse.CONTENT_STYLE_SUPPORTED", AndroidAutoMediaTree.EXTRA_CONTENT_STYLE_SUPPORTED)
+        assertEquals("android.media.browse.SEARCH_SUPPORTED", AndroidAutoMediaTree.EXTRA_SEARCH_SUPPORTED)
+    }
 }
