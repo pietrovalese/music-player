@@ -1,20 +1,25 @@
 package com.pietro.musicplayer.player
 
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import androidx.annotation.DrawableRes
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaSession.MediaItemsWithStartPosition
+import com.pietro.musicplayer.R
 import com.pietro.musicplayer.data.db.PlayHistoryDao
 import com.pietro.musicplayer.data.db.PlaylistDao
 import com.pietro.musicplayer.data.db.SongDao
 import com.pietro.musicplayer.data.mapper.toDomain
+import com.pietro.musicplayer.data.scanner.MediaStoreScanner
 import com.pietro.musicplayer.domain.metadata.GenreNormalizer
 import com.pietro.musicplayer.domain.model.Song
 import com.pietro.musicplayer.domain.recommendation.RecommendationEngine
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -26,24 +31,15 @@ import javax.inject.Singleton
 @OptIn(UnstableApi::class)
 @Singleton
 class AndroidAutoMediaTree @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val scanner: MediaStoreScanner,
     private val songDao: SongDao,
     private val playlistDao: PlaylistDao,
     private val playHistoryDao: PlayHistoryDao
 ) {
 
-    fun getRootItem(): MediaItem {
-        val extras = Bundle().apply {
-            putInt(
-                MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
-                MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
-            )
-            putInt(
-                MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
-                MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
-            )
-            putBoolean(EXTRA_SEARCH_SUPPORTED, true)
-        }
-        return MediaItem.Builder()
+    fun getRootItem(): MediaItem =
+        MediaItem.Builder()
             .setMediaId(ROOT_ID)
             .setMediaMetadata(
                 MediaMetadata.Builder()
@@ -51,20 +47,58 @@ class AndroidAutoMediaTree @Inject constructor(
                     .setIsBrowsable(true)
                     .setIsPlayable(false)
                     .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
-                    .setExtras(extras)
+                    .setExtras(buildRootExtras())
                     .build()
             )
             .build()
+
+    fun getRecentRootItem(): MediaItem =
+        MediaItem.Builder()
+            .setMediaId(RECENT_ROOT_ID)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle("Ascoltati di recente")
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                    .setExtras(buildRootExtras())
+                    .build()
+            )
+            .build()
+
+    private fun buildRootExtras(): Bundle = Bundle().apply {
+        putBoolean(EXTRA_CONTENT_STYLE_SUPPORTED, true)
+        putBoolean(EXTRA_SEARCH_SUPPORTED, true)
+        putInt(
+            MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+            MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+        )
+        putInt(
+            MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+            MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+        )
     }
 
     suspend fun getChildren(parentId: String, page: Int, pageSize: Int): List<MediaItem> {
         val allItems: List<MediaItem> = when {
             parentId == ROOT_ID -> listOf(
-                browsableItem(TAB_HOME, "Per te", "Mix ed elementi recenti", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED),
-                browsableItem(TAB_PLAYLISTS, "Playlist", "Le tue playlist e preferiti", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS),
-                browsableItem(TAB_LIBRARY, "Libreria", "Artisti, album e generi", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED),
-                browsableItem(TAB_SONGS, "Brani", "Tutti i tuoi brani locali", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                browsableItem(TAB_HOME, "Per te", "Mix ed elementi recenti", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED, drawableUri(R.drawable.ic_auto_home)),
+                browsableItem(TAB_PLAYLISTS, "Playlist", "Le tue playlist e preferiti", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS, drawableUri(R.drawable.ic_auto_playlists)),
+                browsableItem(TAB_LIBRARY, "Libreria", "Artisti, album e generi", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED, drawableUri(R.drawable.ic_auto_library)),
+                browsableItem(TAB_SONGS, "Brani", "Tutti i tuoi brani locali", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED, drawableUri(R.drawable.ic_auto_songs))
             )
+
+            parentId == RECENT_ROOT_ID -> {
+                val songs = loadAllSongs()
+                val history = playHistoryDao.getAllPlayHistoryOnce()
+                val recent = RecommendationEngine.computeSnapshot(songs, history).recentSongs
+                val items = if (recent.isNotEmpty()) {
+                    recent
+                } else {
+                    (songs.filter { it.isFavorite } + songs).distinctBy { it.id }.take(20)
+                }
+                items.map { it.toBrowsablePlayableItem(NODE_RECENT) }
+            }
 
             parentId == TAB_HOME -> buildHomeTabItems()
             parentId == TAB_PLAYLISTS -> buildPlaylistsTabItems()
@@ -111,16 +145,17 @@ class AndroidAutoMediaTree @Inject constructor(
 
     suspend fun getItem(mediaId: String): MediaItem? {
         if (mediaId == ROOT_ID) return getRootItem()
+        if (mediaId == RECENT_ROOT_ID) return getRecentRootItem()
         parsePlayableId(mediaId)?.let { (containerId, songId) ->
             val song = resolveSongsForContainer(containerId).firstOrNull { it.id == songId }
                 ?: loadAllSongs().firstOrNull { it.id == songId }
             return song?.toBrowsablePlayableItem(containerId)
         }
         return when (mediaId) {
-            TAB_HOME -> browsableItem(TAB_HOME, "Per te", "Mix ed elementi recenti", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
-            TAB_PLAYLISTS -> browsableItem(TAB_PLAYLISTS, "Playlist", "Le tue playlist e preferiti", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS)
-            TAB_LIBRARY -> browsableItem(TAB_LIBRARY, "Libreria", "Artisti, album e generi", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
-            TAB_SONGS -> browsableItem(TAB_SONGS, "Brani", "Tutti i tuoi brani locali", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+            TAB_HOME -> browsableItem(TAB_HOME, "Per te", "Mix ed elementi recenti", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED, drawableUri(R.drawable.ic_auto_home))
+            TAB_PLAYLISTS -> browsableItem(TAB_PLAYLISTS, "Playlist", "Le tue playlist e preferiti", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS, drawableUri(R.drawable.ic_auto_playlists))
+            TAB_LIBRARY -> browsableItem(TAB_LIBRARY, "Libreria", "Artisti, album e generi", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED, drawableUri(R.drawable.ic_auto_library))
+            TAB_SONGS -> browsableItem(TAB_SONGS, "Brani", "Tutti i tuoi brani locali", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED, drawableUri(R.drawable.ic_auto_songs))
             NODE_FAVORITES -> browsableItem(NODE_FAVORITES, "Brani che ti piacciono", "I tuoi preferiti", MediaMetadata.MEDIA_TYPE_PLAYLIST)
             NODE_RECENT -> browsableItem(NODE_RECENT, "Ascoltati di recente", "Ultime riproduzioni", MediaMetadata.MEDIA_TYPE_PLAYLIST)
             NODE_ALL_SONGS -> browsableItem(NODE_ALL_SONGS, "Tutti i brani", null, MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
@@ -269,6 +304,51 @@ class AndroidAutoMediaTree @Inject constructor(
             safeStartIndex,
             startPositionMs.coerceAtLeast(0L)
         )
+    }
+
+    suspend fun resolveAddedItems(mediaItems: List<MediaItem>): List<MediaItem> {
+        if (mediaItems.isEmpty()) return emptyList()
+        val resolved = mutableListOf<MediaItem>()
+        for (item in mediaItems) {
+            val parsed = parsePlayableId(item.mediaId)
+            val voiceQuery = item.requestMetadata.searchQuery?.trim()
+            val resolvedUri = item.localConfiguration?.uri ?: item.requestMetadata.mediaUri
+            when {
+                parsed != null -> {
+                    val (containerId, songId) = parsed
+                    val song = resolveSongsForContainer(containerId).firstOrNull { it.id == songId }
+                        ?: loadAllSongs().firstOrNull { it.id == songId }
+                    if (song != null) resolved.add(song.toQueueMediaItem())
+                }
+                !voiceQuery.isNullOrEmpty() -> {
+                    val allSongs = loadAllSongs()
+                    val matches = allSongs.filter {
+                        it.title.contains(voiceQuery, ignoreCase = true) ||
+                            it.artist.contains(voiceQuery, ignoreCase = true) ||
+                            it.album.contains(voiceQuery, ignoreCase = true) ||
+                            (it.genre?.contains(voiceQuery, ignoreCase = true) == true)
+                    }
+                    val source = if (matches.isNotEmpty()) matches else allSongs
+                    val (windowSongs, _) = windowAroundIndex(source, 0)
+                    resolved.addAll(windowSongs.map { it.toQueueMediaItem() })
+                }
+                isContainerId(item.mediaId) -> {
+                    val (windowSongs, _) = windowAroundIndex(resolveSongsForContainer(item.mediaId), 0)
+                    resolved.addAll(windowSongs.map { it.toQueueMediaItem() })
+                }
+                resolvedUri != null -> {
+                    resolved.add(item.buildUpon().setUri(resolvedUri).build())
+                }
+                else -> {
+                    val numericId = item.mediaId.toLongOrNull()
+                    val song = if (numericId != null) {
+                        loadAllSongs().firstOrNull { it.id == numericId }
+                    } else null
+                    resolved.add(song?.toQueueMediaItem() ?: item)
+                }
+            }
+        }
+        return resolved
     }
 
     suspend fun buildResumptionQueue(): MediaItemsWithStartPosition {
@@ -460,8 +540,23 @@ class AndroidAutoMediaTree @Inject constructor(
         }
     }
 
-    private suspend fun loadAllSongs(): List<Song> =
-        songDao.getAllSongsOnce().map { it.toDomain() }
+    private suspend fun loadAllSongs(): List<Song> {
+        val dbSongs = songDao.getAllSongsOnce().map { it.toDomain() }
+        if (dbSongs.isNotEmpty()) return dbSongs
+        return runCatching { scanner.getAllSongs() }.getOrDefault(emptyList())
+    }
+
+    private fun drawableUri(@DrawableRes resId: Int): Uri =
+        Uri.parse("android.resource://${context.packageName}/drawable/${context.resources.getResourceEntryName(resId)}")
+
+    private fun isContainerId(mediaId: String): Boolean =
+        mediaId.startsWith(PREFIX_PLAYLIST) ||
+            mediaId.startsWith(PREFIX_MIX) ||
+            mediaId.startsWith(PREFIX_ARTIST) ||
+            mediaId.startsWith(PREFIX_ALBUM) ||
+            mediaId.startsWith(PREFIX_GENRE) ||
+            mediaId == NODE_FAVORITES ||
+            mediaId == NODE_RECENT
 
     private fun browsableItem(
         id: String,
@@ -537,6 +632,7 @@ class AndroidAutoMediaTree @Inject constructor(
 
     companion object {
         const val ROOT_ID = "auto_root"
+        const val RECENT_ROOT_ID = "auto_recent_root"
         const val TAB_HOME = "tab_home"
         const val TAB_PLAYLISTS = "tab_playlists"
         const val TAB_LIBRARY = "tab_library"
@@ -556,6 +652,7 @@ class AndroidAutoMediaTree @Inject constructor(
         const val PREFIX_GENRE = "GENRE:"
         const val PREFIX_PLAY = "PLAY:"
 
+        const val EXTRA_CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
         const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
         const val MAX_PAGE_SIZE = 100
         const val MAX_QUEUE_WINDOW = 50
