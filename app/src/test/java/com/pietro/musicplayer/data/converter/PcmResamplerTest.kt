@@ -4,6 +4,8 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -72,6 +74,54 @@ class PcmResamplerTest {
         val input = ByteArray(100 * 6 * 2) // 100 frames of 5.1 silence
         val output = resampler.process(input) + resampler.flush()
         assertEquals(100 * 2 * 2, output.size)
+    }
+
+    @Test
+    fun `processInto ByteBuffer matches process output identically across 2 seconds of stereo 44_1kHz`() {
+        val inRate = 44_100
+        val outRate = 48_000
+        val channels = 2
+        val bytesPerFrame = channels * 2
+        val totalInFrames = inRate * 2 // 2 seconds
+        val inputBytes = generateSineStereoPcm(inRate, totalInFrames, freqHz = 440.0)
+        val directBuf = ByteBuffer.allocateDirect(inputBytes.size)
+        directBuf.put(inputBytes)
+        directBuf.flip()
+
+        val resamplerBytes = PcmResampler(inRate, channels, outRate)
+        val resamplerBuf = PcmResampler(inRate, channels, outRate)
+
+        val outA = ByteArrayOutputStream()
+        val outB = ByteArrayOutputStream()
+        val chunkFrames = 1_152 // typical MP3 frame size
+        var frameOffset = 0
+        while (frameOffset < totalInFrames) {
+            val frames = minOf(chunkFrames, totalInFrames - frameOffset)
+            val byteOff = frameOffset * bytesPerFrame
+            val byteLen = frames * bytesPerFrame
+
+            val chunkA = resamplerBytes.process(inputBytes, byteOff, byteLen)
+            if (chunkA.isNotEmpty()) outA.write(chunkA)
+
+            resamplerBuf.processInto(directBuf, byteOff, byteLen) { buf, len ->
+                outB.write(buf, 0, len)
+            }
+            frameOffset += frames
+        }
+
+        val flushA = resamplerBytes.flush()
+        if (flushA.isNotEmpty()) outA.write(flushA)
+        resamplerBuf.flushInto { buf, len -> outB.write(buf, 0, len) }
+
+        val bytesA = outA.toByteArray()
+        val bytesB = outB.toByteArray()
+        assertArrayEquals(bytesA, bytesB)
+
+        val outFrames = bytesB.size / bytesPerFrame
+        assertTrue(
+            "Expected ~96000 output frames for 2s at 48kHz, got $outFrames",
+            abs(outFrames - 96_000) <= 15
+        )
     }
 
     private fun generateSineStereoPcm(sampleRate: Int, frames: Int, freqHz: Double): ByteArray {

@@ -403,7 +403,11 @@ fun SpaceOptimizerScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    "Confronto A/B pronto",
+                                    if (test.elapsedMs > 0L) {
+                                        "Confronto A/B pronto • ${formatElapsed(test.elapsedMs)}"
+                                    } else {
+                                        "Confronto A/B pronto"
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = SpotifyGreen
                                 )
@@ -492,7 +496,8 @@ fun SpaceOptimizerScreen(
                             ) {
                                 Text(
                                     if (progress.isRunning) {
-                                        "Conversione ${progress.processed}/${progress.total}"
+                                        val workersSuffix = if (progress.activeWorkers > 1) " (${progress.activeWorkers}× parallelo)" else ""
+                                        "Conversione ${progress.processed}/${progress.total}$workersSuffix"
                                     } else {
                                         "Completato (${progress.processed}/${progress.total})"
                                     },
@@ -516,9 +521,15 @@ fun SpaceOptimizerScreen(
                             )
                             Text(
                                 if (progress.isRunning) {
-                                    "${progress.currentTitle} • Risparmiati ${formatBytes(progress.savedBytes)}"
+                                    val timing = if (progress.processed > 0 && progress.elapsedMs > 0L) {
+                                        val remaining = (progress.total - progress.processed).coerceAtLeast(0)
+                                        val etaMs = ((progress.elapsedMs.toDouble() / progress.processed.toDouble()) * remaining).toLong()
+                                        " • ${formatElapsed(progress.elapsedMs)} • ETA ~${formatElapsed(etaMs)}"
+                                    } else ""
+                                    "${progress.currentTitle}$timing"
                                 } else {
-                                    "Spazio recuperabile: ${formatBytes(progress.savedBytes)}" +
+                                    val elapsedSuffix = if (progress.elapsedMs > 0L) " in ${formatElapsed(progress.elapsedMs)}" else ""
+                                    "Spazio recuperabile: ${formatBytes(progress.savedBytes)}$elapsedSuffix" +
                                         if (progress.failedCount > 0) " • Errori: ${progress.failedCount}" else ""
                                 },
                                 style = MaterialTheme.typography.bodySmall,
@@ -821,5 +832,16 @@ private fun formatBytes(bytes: Long): String {
         String.format(Locale.getDefault(), "%.2f GB", mb / 1024.0)
     } else {
         String.format(Locale.getDefault(), "%.1f MB", mb)
+    }
+}
+
+private fun formatElapsed(elapsedMs: Long): String {
+    val totalSeconds = elapsedMs.coerceAtLeast(0L) / 1000.0
+    return if (totalSeconds >= 60.0) {
+        val mins = (totalSeconds / 60.0).toInt()
+        val secs = (totalSeconds % 60.0).toInt()
+        "${mins}m ${secs}s"
+    } else {
+        String.format(Locale.getDefault(), "%.1f s", totalSeconds)
     }
 }

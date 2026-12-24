@@ -1,5 +1,7 @@
 package com.pietro.musicplayer.data.converter
 
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -28,6 +30,7 @@ object OggOpusTagWriter {
     private val OPUS_TAGS_MAGIC = "OpusTags".toByteArray(StandardCharsets.US_ASCII)
     private const val VENDOR_STRING = "SpotifyLocalOpus"
     private const val MAX_SINGLE_PAGE_PAYLOAD = 60_000
+    private const val IO_BUFFER_BYTES = 64 * 1024
 
     private val crcTable = IntArray(256).also { table ->
         val poly = 0x04C11DB7
@@ -106,8 +109,8 @@ object OggOpusTagWriter {
 
     fun injectTags(inputFile: File, outputFile: File, tags: OpusTagMetadata): Boolean {
         val succeeded = try {
-            FileInputStream(inputFile).use { input ->
-                FileOutputStream(outputFile).use { output ->
+            BufferedInputStream(FileInputStream(inputFile), IO_BUFFER_BYTES).use { input ->
+                BufferedOutputStream(FileOutputStream(outputFile), IO_BUFFER_BYTES).use { output ->
                     injectTagsStream(input, output, tags)
                 }
             }

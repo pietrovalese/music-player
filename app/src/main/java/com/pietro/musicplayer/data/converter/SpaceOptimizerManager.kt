@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
 import com.pietro.musicplayer.data.db.SongDao
@@ -17,15 +18,27 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Collections
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -55,7 +68,8 @@ data class SingleTrackTestResult(
     val originalItem: ConvertibleSongItem,
     val tempOpusFile: File,
     val opusSizeBytes: Long,
-    val bitrateKbps: Int
+    val bitrateKbps: Int,
+    val elapsedMs: Long = 0L
 )
 
 @Immutable
@@ -65,7 +79,9 @@ data class BatchConversionProgress(
     val currentTitle: String,
     val savedBytes: Long,
     val failedCount: Int,
-    val isRunning: Boolean
+    val isRunning: Boolean,
+    val elapsedMs: Long = 0L,
+    val activeWorkers: Int = 1
 )
 
 @Immutable
@@ -211,6 +227,7 @@ class SpaceOptimizerManager @Inject constructor(
                 trackNumber = item.song.trackNumber
             )
             try {
+                val startMs = SystemClock.elapsedRealtime()
                 val result = transcoder.transcodeToOpus(
                     sourceUri = item.song.uri,
                     outputFile = tempFile,
@@ -220,6 +237,7 @@ class SpaceOptimizerManager @Inject constructor(
                         _uiState.update { state -> state.copy(testProgress = progress) }
                     }
                 )
+                val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
                 result.fold(
                     onSuccess = { outFile ->
                         _uiState.update {
@@ -230,9 +248,10 @@ class SpaceOptimizerManager @Inject constructor(
                                     originalItem = item,
                                     tempOpusFile = outFile,
                                     opusSizeBytes = outFile.length(),
-                                    bitrateKbps = preset.bitrateKbps
+                                    bitrateKbps = preset.bitrateKbps,
+                                    elapsedMs = elapsedMs
                                 ),
-                                statusMessage = "Test pronto! Confronta la qualità di Opus con l'originale."
+                                statusMessage = "Test pronto in ${formatElapsedLabel(elapsedMs)}! Confronta la qualità di Opus con l'originale."
                             )
                         }
                     },
@@ -307,11 +326,16 @@ class SpaceOptimizerManager @Inject constructor(
 
         conversionJob = scope.launch {
             val workDir = File(context.cacheDir, "opus_batch").apply { mkdirs() }
-            var processed = 0
-            var savedBytes = 0L
-            var failedCount = 0
-            val pendingDeletes = mutableListOf<PendingOriginalDelete>()
-            val convertedIds = mutableSetOf<Long>()
+            val workerCount = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 3)
+            val semaphore = Semaphore(workerCount)
+            val dbMutex = Mutex()
+            val fallbackMutex = Mutex()
+            val processed = AtomicInteger(0)
+            val failedCount = AtomicInteger(0)
+            val savedBytes = AtomicLong(0L)
+            val pendingDeletes = Collections.synchronizedList(mutableListOf<PendingOriginalDelete>())
+            val convertedIds = Collections.synchronizedSet(mutableSetOf<Long>())
+            val startMs = SystemClock.elapsedRealtime()
 
             _uiState.update {
                 it.copy(
@@ -321,86 +345,112 @@ class SpaceOptimizerManager @Inject constructor(
                         currentTitle = items.first().song.title,
                         savedBytes = 0L,
                         failedCount = 0,
-                        isRunning = true
+                        isRunning = true,
+                        elapsedMs = 0L,
+                        activeWorkers = workerCount
                     ),
                     statusMessage = null
                 )
             }
 
             try {
-                for (item in items) {
-                    _uiState.update { state ->
-                        state.copy(
-                            batchProgress = state.batchProgress?.copy(currentTitle = item.song.title)
-                        )
-                    }
-                    val tempFile = File(workDir, "conv_${item.song.id}.ogg")
-                    val tags = OpusTagMetadata(
-                        title = item.song.title,
-                        artist = item.song.artist,
-                        album = item.song.album,
-                        genre = item.song.genre,
-                        year = item.song.year,
-                        trackNumber = item.song.trackNumber
-                    )
-                    val res = transcoder.transcodeToOpus(item.song.uri, tempFile, preset, tags)
-                    if (res.isSuccess) {
-                        val pendingDelete = publishAndReplaceSong(item, tempFile)
-                        if (pendingDelete != null) {
-                            savedBytes += pendingDelete.savedBytes
-                            pendingDeletes.add(pendingDelete)
-                            convertedIds.add(item.song.id)
-                        } else {
-                            failedCount++
-                        }
-                    } else {
-                        failedCount++
-                    }
-                    if (tempFile.exists()) tempFile.delete()
-                    processed++
+                coroutineScope {
+                    items.map { item ->
+                        async(Dispatchers.Default) {
+                            semaphore.withPermit {
+                                val tempFile = File(workDir, "conv_${item.song.id}.ogg")
+                                val tags = OpusTagMetadata(
+                                    title = item.song.title,
+                                    artist = item.song.artist,
+                                    album = item.song.album,
+                                    genre = item.song.genre,
+                                    year = item.song.year,
+                                    trackNumber = item.song.trackNumber
+                                )
+                                var res = transcoder.transcodeToOpus(item.song.uri, tempFile, preset, tags)
+                                if (res.isFailure) {
+                                    // Sequential 1-time retry for OEMs capping simultaneous MediaCodec instances
+                                    res = fallbackMutex.withLock {
+                                        if (tempFile.exists()) tempFile.delete()
+                                        transcoder.transcodeToOpus(item.song.uri, tempFile, preset, tags)
+                                    }
+                                }
+                                if (res.isSuccess) {
+                                    val pendingDelete = dbMutex.withLock {
+                                        publishAndReplaceSong(item, tempFile)
+                                    }
+                                    if (pendingDelete != null) {
+                                        savedBytes.addAndGet(pendingDelete.savedBytes)
+                                        pendingDeletes.add(pendingDelete)
+                                        convertedIds.add(item.song.id)
+                                    } else {
+                                        failedCount.incrementAndGet()
+                                    }
+                                } else {
+                                    failedCount.incrementAndGet()
+                                }
+                                if (tempFile.exists()) tempFile.delete()
+                                val done = processed.incrementAndGet()
+                                val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
 
-                    _uiState.update { state ->
-                        state.copy(
-                            batchProgress = BatchConversionProgress(
-                                processed = processed,
-                                total = items.size,
-                                currentTitle = item.song.title,
-                                savedBytes = savedBytes,
-                                failedCount = failedCount,
-                                isRunning = true
-                            )
-                        )
-                    }
+                                _uiState.update { state ->
+                                    state.copy(
+                                        batchProgress = BatchConversionProgress(
+                                            processed = done,
+                                            total = items.size,
+                                            currentTitle = item.song.title,
+                                            savedBytes = savedBytes.get(),
+                                            failedCount = failedCount.get(),
+                                            isRunning = true,
+                                            elapsedMs = elapsed,
+                                            activeWorkers = workerCount
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }.awaitAll()
                 }
 
+                val finalElapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                val finalDeletes = synchronized(pendingDeletes) { pendingDeletes.toList() }
+                val finalConverted = synchronized(convertedIds) { convertedIds.toSet() }
+                val finalFailed = failedCount.get()
+                val finalSaved = savedBytes.get()
+                val finalProcessed = processed.get()
+
                 _uiState.update { state ->
-                    val mergedPending = (state.pendingDeleteOriginals + pendingDeletes).distinctBy { it.songId }
+                    val mergedPending = (state.pendingDeleteOriginals + finalDeletes).distinctBy { it.songId }
                     state.copy(
                         batchProgress = BatchConversionProgress(
-                            processed = processed,
+                            processed = finalProcessed,
                             total = items.size,
                             currentTitle = "",
-                            savedBytes = savedBytes,
-                            failedCount = failedCount,
-                            isRunning = false
+                            savedBytes = finalSaved,
+                            failedCount = finalFailed,
+                            isRunning = false,
+                            elapsedMs = finalElapsed,
+                            activeWorkers = workerCount
                         ),
                         pendingDeleteOriginals = mergedPending,
-                        convertibleSongs = state.convertibleSongs.filterNot { it.song.id in convertedIds },
-                        alreadyOpusCount = state.alreadyOpusCount + convertedIds.size,
-                        statusMessage = "Conversione completata: ${convertedIds.size} brani convertiti" +
-                            (if (failedCount > 0) " ($failedCount errori)" else "") +
+                        convertibleSongs = state.convertibleSongs.filterNot { it.song.id in finalConverted },
+                        alreadyOpusCount = state.alreadyOpusCount + finalConverted.size,
+                        statusMessage = "Conversione completata in ${formatElapsedLabel(finalElapsed)}: ${finalConverted.size} brani convertiti" +
+                            (if (finalFailed > 0) " ($finalFailed errori)" else "") +
                             ". Elimina gli originali per liberare spazio."
                     )
                 }
             } catch (_: CancellationException) {
+                val finalDeletes = synchronized(pendingDeletes) { pendingDeletes.toList() }
+                val finalConverted = synchronized(convertedIds) { convertedIds.toSet() }
                 _uiState.update { state ->
-                    val mergedPending = (state.pendingDeleteOriginals + pendingDeletes).distinctBy { it.songId }
+                    val mergedPending = (state.pendingDeleteOriginals + finalDeletes).distinctBy { it.songId }
                     state.copy(
                         batchProgress = null,
                         pendingDeleteOriginals = mergedPending,
-                        convertibleSongs = state.convertibleSongs.filterNot { it.song.id in convertedIds },
-                        alreadyOpusCount = state.alreadyOpusCount + convertedIds.size,
-                        statusMessage = "Conversione annullata (${convertedIds.size} brani già convertiti)."
+                        convertibleSongs = state.convertibleSongs.filterNot { it.song.id in finalConverted },
+                        alreadyOpusCount = state.alreadyOpusCount + finalConverted.size,
+                        statusMessage = "Conversione annullata (${finalConverted.size} brani già convertiti)."
                     )
                 }
             } finally {
@@ -470,8 +520,8 @@ class SpaceOptimizerManager @Inject constructor(
 
         try {
             resolver.openOutputStream(newUri)?.use { out ->
-                FileInputStream(opusFile).use { input ->
-                    input.copyTo(out)
+                BufferedInputStream(FileInputStream(opusFile), IO_BUFFER_BYTES).use { input ->
+                    input.copyTo(out, IO_BUFFER_BYTES)
                 }
             } ?: run {
                 resolver.delete(newUri, null, null)
@@ -528,7 +578,19 @@ class SpaceOptimizerManager @Inject constructor(
     private fun sanitizeFileName(raw: String): String =
         raw.replace(Regex("[\\\\/:*?\"<>|]+"), "_").trim().ifBlank { "track" }
 
+    private fun formatElapsedLabel(elapsedMs: Long): String {
+        val totalSeconds = elapsedMs.coerceAtLeast(0L) / 1000.0
+        return if (totalSeconds >= 60.0) {
+            val mins = (totalSeconds / 60.0).toInt()
+            val secs = (totalSeconds % 60.0).toInt()
+            "${mins}m ${secs}s"
+        } else {
+            String.format(Locale.getDefault(), "%.1f s", totalSeconds)
+        }
+    }
+
     private companion object {
+        const val IO_BUFFER_BYTES = 64 * 1024
         val ALBUM_ART_CONTENT_URI: Uri = Uri.parse("content://media/external/audio/albumart")
     }
 }
