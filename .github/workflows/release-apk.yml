@@ -30,13 +30,13 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build signed APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Build signed Release APK
+        run: ./gradlew assembleRelease --no-daemon
 
       - name: Prepare APK artifact
         run: |
           mkdir -p release-output
-          cp app/build/outputs/apk/debug/app-debug.apk "release-output/Spotify-v1.0.${{ github.run_number }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "release-output/Spotify-v1.0.${{ github.run_number }}.apk"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
